@@ -665,7 +665,14 @@ test('MCP stdio server supports standard (5 tools), ultra (2 tools), and granula
   assert.deepEqual(ultraNames, ['run', 'tabs']);
   const stdSize = JSON.stringify(std.listRes.result.tools).length;
   const ultraSize = JSON.stringify(ultra.listRes.result.tools).length;
+  assert.ok(stdSize <= 5200, `expected compact standard schema <= 5200 chars (~1300 tok), got ${stdSize}`);
   assert.ok(ultraSize < stdSize * 0.4, `expected ultra schema (${ultraSize}) < 40% of standard (${stdSize})`);
+  for (const name of ['tabs', 'view', 'manage']) {
+    const tool = std.listRes.result.tools.find((t) => t.name === name);
+    assert.notEqual(tool.inputSchema.additionalProperties, false, `${name} must allow passthrough optional keys`);
+  }
+  const actTool = std.listRes.result.tools.find((t) => t.name === 'act');
+  assert.notEqual(actTool.inputSchema.properties.steps.items.additionalProperties, false, 'act steps must allow passthrough optional keys');
 
   const gran = await queryMcpTools(['--tools=granular']);
   const granNames = gran.listRes.result.tools.map((t) => t.name).sort();

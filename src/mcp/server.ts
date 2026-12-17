@@ -55,49 +55,31 @@ function toMcpContent(res: ToolResult) {
   return { content };
 }
 
-const actStepSchema = z.object({
-  action: z.enum([
-    'goto', 'back', 'forward', 'reload',
-    'click', 'dblclick', 'rightclick', 'hover',
-    'fill', 'type', 'press', 'select', 'check', 'uncheck',
-    'drag', 'scroll', 'wait', 'upload', 'dialog', 'eval',
-  ]),
-  ref: z.string().optional(),
-  selector: z.string().optional(),
-  label: z.string().optional(),
-  role: z.string().optional(),
-  x: z.number().optional(),
-  y: z.number().optional(),
-  toRef: z.string().optional(),
-  toSelector: z.string().optional(),
-  toX: z.number().optional(),
-  toY: z.number().optional(),
-  url: z.string().optional(),
-  value: z.string().optional(),
-  text: z.string().optional(),
-  key: z.string().optional(),
-  files: z.array(z.string()).optional(),
-  accept: z.boolean().optional(),
-  promptText: z.string().optional(),
-  code: z.string().optional(),
-  mainWorld: z.boolean().optional(),
-  delayMs: z.number().optional(),
-  submit: z.boolean().optional(),
-  clear: z.boolean().optional(),
-  deltaX: z.number().optional(),
-  deltaY: z.number().optional(),
-  direction: z.enum(['up', 'down', 'left', 'right', 'top', 'bottom']).optional(),
-  ms: z.number().optional(),
-  timeoutMs: z.number().optional(),
-  waitUntil: z.enum(['domcontentloaded', 'load', 'networkidle']).optional(),
-  modifiers: z.array(z.enum(['Alt', 'Control', 'Meta', 'Shift'])).optional(),
-  trusted: z.boolean().optional(),
-  responseUrl: z.string().optional(),
-  status: z.number().int().optional(),
-  method: z.string().optional(),
-  includeBody: z.boolean().optional(),
-  download: z.union([z.boolean(), z.string()]).optional(),
-});
+const actStepSchema = z
+  .object({
+    action: z.enum([
+      'goto', 'back', 'forward', 'reload',
+      'click', 'dblclick', 'rightclick', 'hover',
+      'fill', 'type', 'press', 'select', 'check', 'uncheck',
+      'drag', 'scroll', 'wait', 'upload', 'dialog', 'eval',
+    ]),
+    ref: z.string().optional(),
+    selector: z.string().optional(),
+    label: z.string().optional(),
+    text: z.string().optional(),
+    role: z.string().optional(),
+    url: z.string().optional(),
+    value: z.string().optional(),
+    key: z.string().optional(),
+    direction: z.enum(['up', 'down', 'left', 'right', 'top', 'bottom']).optional(),
+    ms: z.number().optional(),
+    responseUrl: z.string().optional(),
+    download: z.union([z.boolean(), z.string()]).optional(),
+    files: z.array(z.string()).optional(),
+    accept: z.boolean().optional(),
+    timeoutMs: z.number().optional(),
+  })
+  .passthrough();
 
 export async function startMcpServer(
   binEntryPath: string,
@@ -112,26 +94,22 @@ export async function startMcpServer(
   );
 
   // 1. tabs (present in all modes)
-  server.tool(
+  server.registerTool(
     'tabs',
-    'Tabs & groups: list, open (task group), use (existing tab in place), group, close, release, finish. Optional `view` reads in 1 turn.',
     {
-      action: z.enum(['list', 'open', 'use', 'close', 'release', 'finish', 'group']),
-      url: z.string().optional(),
-      title: z.string().optional(),
-      query: z.string().optional(),
-      tabId: z.number().int().optional(),
-      active: z.boolean().optional(),
-      task: z.string().optional(),
-      newTitle: z.string().optional(),
-      color: z.enum(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']).optional(),
-      focus: z.boolean().optional(),
-      collapsed: z.boolean().optional(),
-      keepOpen: z.boolean().optional(),
-      openIfMissing: z.boolean().optional(),
-      forceCloseUserTab: z.boolean().optional(),
-      view: z.enum(['none', 'snapshot', 'interactive', 'outline', 'text', 'markdown']).optional(),
-      maxChars: z.number().int().optional(),
+      description:
+        'Tabs/groups: list, open (task group), use (user tab in place), group, close, release, finish. Optional `view` reads in 1 turn. Extra opts: title,newTitle,color,focus,collapsed,keepOpen,openIfMissing,maxChars.',
+      inputSchema: z
+        .object({
+          action: z.enum(['list', 'open', 'use', 'close', 'release', 'finish', 'group']),
+          url: z.string().optional(),
+          tabId: z.number().int().optional(),
+          active: z.boolean().optional(),
+          task: z.string().optional(),
+          query: z.string().optional(),
+          view: z.enum(['none', 'snapshot', 'interactive', 'outline', 'text', 'markdown']).optional(),
+        })
+        .passthrough(),
     },
     async (args) => {
       const res = await callDaemonTool(binEntryPath, 'tabs', { ...args, clientId });
@@ -140,15 +118,18 @@ export async function startMcpServer(
   );
 
   // 2. run (present in all modes; in `ultra` mode it is the primary execution & reading surface)
-  server.tool(
+  server.registerTool(
     'run',
-    toolsMode === 'ultra'
-      ? 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readSection,readTables,readLinks,find,extract,snapshot,diff,goto,click,clickText,fill,fillLabel,select,press,scroll,wait,screenshot,pdf,console,network,downloads,storage,route,unroute,eval,resize,emulate) & `tabs`.'
-      : 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readTables,readLinks,find,extract,snapshot,diff,clickText,fillLabel,storage,route,unroute,eval,resize) & `tabs` in 1 turn.',
     {
-      tabId: z.number().int().optional(),
-      code: z.string(),
-      timeoutMs: z.number().int().optional(),
+      description:
+        toolsMode === 'ultra'
+          ? 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readSection,readTables,readLinks,find,extract,snapshot,diff,goto,click,clickText,fill,fillLabel,select,press,scroll,wait,screenshot,pdf,console,network,downloads,storage,route,unroute,eval,resize,emulate) & `tabs`.'
+          : 'Async JS in 1 turn with `page` (outline,readPageText,readMarkdown,readSectionHtml,readTables,readLinks,find,extract,snapshot,diff,clickText,fillLabel,storage,route,unroute,downloads,eval,resize) & `tabs`.',
+      inputSchema: {
+        tabId: z.number().int().optional(),
+        code: z.string(),
+        timeoutMs: z.number().int().optional(),
+      },
     },
     async (args) => {
       const res = await callDaemonTool(binEntryPath, 'run', { ...args, clientId });
@@ -158,43 +139,37 @@ export async function startMcpServer(
 
   if (toolsMode !== 'ultra') {
     // 3. view (progressive disclosure + inspection)
-    server.tool(
+    server.registerTool(
       'view',
-      toolsMode === 'granular'
-        ? 'Interactive `snapshot`/`diff`, `screenshot` (annotate:true for [eN] tags), `console`, `network` (JSON digest), `downloads`, or `pdf`.'
-        : 'Read/inspect: outline (s1,s2…), text/markdown/html (paginated via offset), tables, links, find, extract (schema:{field:"css[@attr]"}), snapshot, diff, screenshot (annotate:true), console, network (JSON digest), downloads, pdf.',
       {
-        tabId: z.number().int().optional(),
-        mode:
+        description:
           toolsMode === 'granular'
-            ? z.enum(['snapshot', 'diff', 'screenshot', 'console', 'network', 'downloads', 'pdf']).optional()
-            : z
-                .enum([
-                  'snapshot', 'diff', 'outline', 'text', 'markdown', 'html',
-                  'tables', 'links', 'find', 'extract', 'screenshot', 'console', 'network', 'downloads', 'pdf',
-                ])
-                .optional(),
-        section: z.string().optional(),
-        selector: z.string().optional(),
-        find: z.string().optional(),
-        ref: z.string().optional(),
-        scope: z.enum(['auto', 'main', 'full']).optional(),
-        interactiveOnly: z.boolean().optional(),
-        rawHtml: z.boolean().optional(),
-        offset: z.number().int().nonnegative().optional(),
-        maxChars: z.number().int().optional(),
-        schema: z.record(z.unknown()).optional().describe('CSS map {field:"css[@attr]"} or {rows:{selector,fields}} (not JSON Schema)'),
-        annotate: z.boolean().optional(),
-        fullPage: z.boolean().optional(),
-        format: z.enum(['jpeg', 'png', 'webp']).optional(),
-        quality: z.number().int().optional(),
-        maxDim: z.number().int().optional(),
-        savePath: z.string().optional(),
-        filter: z.string().optional(),
-        level: z.enum(['all', 'error', 'warn', 'info', 'log']).optional(),
-        limit: z.number().int().optional(),
-        clear: z.boolean().optional(),
-        includeBodies: z.boolean().optional(),
+            ? 'Interactive `snapshot`/`diff`, `screenshot` (annotate:true), `console`, `network` (JSON digest), `downloads`, `pdf`. Extra: ref,scope,interactiveOnly,fullPage,format,quality,maxDim,level,limit,clear.'
+            : 'Read/inspect: outline, text, markdown, html, tables, links, find, extract (schema:{field:"css[@attr]"}|{rows:{selector,fields}}), snapshot, diff, screenshot (annotate:true), console, network, downloads, pdf. Extra: ref,scope,interactiveOnly,rawHtml,fullPage,format,quality,maxDim,level,limit,clear.',
+        inputSchema: z
+          .object({
+            tabId: z.number().int().optional(),
+            mode:
+              toolsMode === 'granular'
+                ? z.enum(['snapshot', 'diff', 'screenshot', 'console', 'network', 'downloads', 'pdf']).optional()
+                : z
+                    .enum([
+                      'snapshot', 'diff', 'outline', 'text', 'markdown', 'html',
+                      'tables', 'links', 'find', 'extract', 'screenshot', 'console', 'network', 'downloads', 'pdf',
+                    ])
+                    .optional(),
+            section: z.string().optional(),
+            selector: z.string().optional(),
+            find: z.string().optional(),
+            offset: z.number().int().nonnegative().optional(),
+            maxChars: z.number().int().optional(),
+            schema: z.record(z.unknown()).optional(),
+            annotate: z.boolean().optional(),
+            savePath: z.string().optional(),
+            filter: z.string().optional(),
+            includeBodies: z.boolean().optional(),
+          })
+          .passthrough(),
       },
       async (args) => {
         const res = await callDaemonTool(binEntryPath, 'view', { ...args, clientId });
@@ -203,13 +178,16 @@ export async function startMcpServer(
     );
 
     // 4. act
-    server.tool(
+    server.registerTool(
       'act',
-      'Run 1+ steps (`ref|selector|label|text|role|x/y`). Auto-returns compact `diff`.',
       {
-        tabId: z.number().int().optional(),
-        steps: z.array(actStepSchema).min(1),
-        returnView: z.enum(['none', 'diff', 'snapshot', 'text', 'screenshot']).optional(),
+        description:
+          'Run 1+ steps (`ref|selector|label|text|role|x/y`); returns compact `diff`. Extra step opts: x,y,toRef,toSelector,toX,toY,promptText,code,mainWorld,delayMs,submit,clear,deltaX,deltaY,waitUntil,modifiers,trusted,status,method,includeBody.',
+        inputSchema: {
+          tabId: z.number().int().optional(),
+          steps: z.array(actStepSchema).min(1),
+          returnView: z.enum(['none', 'diff', 'snapshot', 'text', 'screenshot']).optional(),
+        },
       },
       async (args) => {
         const res = await callDaemonTool(binEntryPath, 'act', { ...args, clientId });
@@ -218,37 +196,32 @@ export async function startMcpServer(
     );
 
     // 5. manage
-    server.tool(
+    server.registerTool(
       'manage',
-      'Resize/emulate (mobile,dark,UA,geo,tz), toggle console/network capture, inspect/set/clear redacted `storage`, mock/block requests via `route`, or `status`.',
       {
-        action: z.enum(['resize', 'emulate', 'reset_emulation', 'capture_start', 'capture_stop', 'storage', 'route', 'status']),
-        tabId: z.number().int().optional(),
-        width: z.number().int().optional(),
-        height: z.number().int().optional(),
-        deviceScaleFactor: z.number().optional(),
-        mobile: z.boolean().optional(),
-        colorScheme: z.enum(['dark', 'light', 'no-preference']).optional(),
-        userAgent: z.string().optional(),
-        latitude: z.number().optional(),
-        longitude: z.number().optional(),
-        accuracy: z.number().optional(),
-        timezone: z.string().optional(),
-        windowResize: z.boolean().optional(),
-        console: z.boolean().optional(),
-        network: z.boolean().optional(),
-        storageOp: z.enum(['read', 'set', 'clear']).optional(),
-        storageType: z.enum(['all', 'localStorage', 'sessionStorage', 'cookies']).optional(),
-        filter: z.string().optional(),
-        key: z.string().optional(),
-        value: z.string().optional(),
-        routeOp: z.enum(['add', 'list', 'clear']).optional(),
-        urlPattern: z.string().optional(),
-        block: z.boolean().optional(),
-        status: z.number().int().optional(),
-        body: z.string().optional(),
-        contentType: z.string().optional(),
-        headers: z.record(z.string()).optional(),
+        description:
+          'Resize/emulate, console/network capture, redacted `storage` (read/set/clear), CDP `route` (add/list/clear), or `status`. Extra: deviceScaleFactor,userAgent,latitude,longitude,accuracy,timezone,windowResize,filter,contentType,headers.',
+        inputSchema: z
+          .object({
+            action: z.enum(['resize', 'emulate', 'reset_emulation', 'capture_start', 'capture_stop', 'storage', 'route', 'status']),
+            tabId: z.number().int().optional(),
+            width: z.number().int().optional(),
+            height: z.number().int().optional(),
+            mobile: z.boolean().optional(),
+            colorScheme: z.enum(['dark', 'light', 'no-preference']).optional(),
+            console: z.boolean().optional(),
+            network: z.boolean().optional(),
+            storageOp: z.enum(['read', 'set', 'clear']).optional(),
+            storageType: z.enum(['all', 'localStorage', 'sessionStorage', 'cookies']).optional(),
+            key: z.string().optional(),
+            value: z.string().optional(),
+            routeOp: z.enum(['add', 'list', 'clear']).optional(),
+            urlPattern: z.string().optional(),
+            block: z.boolean().optional(),
+            status: z.number().int().optional(),
+            body: z.string().optional(),
+          })
+          .passthrough(),
       },
       async (args) => {
         const res = await callDaemonTool(binEntryPath, 'manage', { ...args, clientId });
