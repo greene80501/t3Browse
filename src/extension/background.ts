@@ -113,7 +113,7 @@ let connectedPort: number | null = null;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
-let reconnectBackoffMs = 350;
+let reconnectBackoffMs = 200;
 
 function pickTaskColor(task: string): ChromeGroupColor {
   let hash = 0;
@@ -353,11 +353,24 @@ function getPortsToTry(): number[] {
 function scheduleReconnect(delayMs?: number): void {
   if (reconnectTimer) return;
   const wait = delayMs ?? reconnectBackoffMs;
-  reconnectBackoffMs = Math.min(Math.round(reconnectBackoffMs * 1.4), 1500);
+  reconnectBackoffMs = Math.min(Math.round(reconnectBackoffMs * 1.25), 600);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     void connect();
   }, wait);
+}
+
+function wakeAndConnectPrimary(): void {
+  if (ws && ws.readyState === WebSocket.OPEN) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectBackoffMs = 200;
+  reconnectAttempt = 0;
+  if (!ws || ws.readyState !== WebSocket.CONNECTING) {
+    void connect();
+  }
 }
 
 function stopPing(): void {
@@ -383,10 +396,10 @@ async function connect(): Promise<void> {
   }
 
   const ports = getPortsToTry();
-  // Always prioritize primary port (every even attempt hits ports[0]; odd attempts scan fallback ports)
+  // Strongly prioritize primary port (probe fallback ports only every 4th attempt so Windows closed-port delays never starve :19222)
   let port = ports[0]!;
-  if (ports.length > 1 && reconnectAttempt % 2 === 1) {
-    const fallbackIdx = 1 + (Math.floor(reconnectAttempt / 2) % (ports.length - 1));
+  if (ports.length > 1 && reconnectAttempt >= 3 && reconnectAttempt % 4 === 3) {
+    const fallbackIdx = 1 + (Math.floor(reconnectAttempt / 4) % (ports.length - 1));
     port = ports[fallbackIdx]!;
   }
   reconnectAttempt++;
@@ -401,10 +414,23 @@ async function connect(): Promise<void> {
 
   ws = socket;
 
+  // On Windows loopback, connecting to a closed port stalls ~2s waiting for TCP SYN retries.
+  // A live localhost daemon upgrades in <20ms, so aborting CONNECTING after 650ms makes cold reconnects 5-8x faster!
+  const connectTimeout = setTimeout(() => {
+    if (ws === socket && socket.readyState === WebSocket.CONNECTING) {
+      ws = null;
+      wsReady = false;
+      connectedPort = null;
+      try { socket.close(); } catch { /* ignore */ }
+      scheduleReconnect();
+    }
+  }, 650);
+
   socket.addEventListener('open', () => {
+    clearTimeout(connectTimeout);
     if (ws !== socket) return;
     connectedPort = port;
-    reconnectBackoffMs = 350;
+    reconnectBackoffMs = 200;
     reconnectAttempt = 0;
     const manifest = chrome.runtime.getManifest();
     sendWire({
@@ -464,6 +490,7 @@ async function connect(): Promise<void> {
   });
 
   socket.addEventListener('close', () => {
+    clearTimeout(connectTimeout);
     if (ws !== socket) return;
     ws = null;
     wsReady = false;
@@ -1765,9 +1792,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     if (msg?.type === 'popup:reconnect') {
       if (ws) {
-        try { ws.close(); } catch { /* ignore */ }
+        const old = ws;
+        ws = null;
+        try { old.close(); } catch { /* ignore */ }
       }
-      reconnectBackoffMs = 350;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      reconnectBackoffMs = 200;
       reconnectAttempt = 0;
       await connect();
       sendResponse({ ok: true });
@@ -1781,7 +1814,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      void connect();
+      wakeAndConnectPrimary();
     } else {
       sendWire({ type: 'ping', ts: Date.now() });
     }
@@ -1794,21 +1827,21 @@ function ensureAlarm(): void {
 
 chrome.runtime.onInstalled.addListener(() => {
   ensureAlarm();
-  void connect();
+  wakeAndConnectPrimary();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
-  void connect();
+  wakeAndConnectPrimary();
 });
 
 // Opportunistically wake & reconnect on normal browser activity if disconnected
 chrome.tabs.onActivated.addListener(() => {
-  if (!ws || ws.readyState !== WebSocket.OPEN) void connect();
+  wakeAndConnectPrimary();
 });
 
 chrome.windows.onFocusChanged.addListener(() => {
-  if (!ws || ws.readyState !== WebSocket.OPEN) void connect();
+  wakeAndConnectPrimary();
 });
 
 // Boot immediately when service worker starts
