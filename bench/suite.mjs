@@ -858,13 +858,13 @@ async function main() {
       return `${somMs}ms, overlay cleaned`;
     });
 
-    await cap('js_dialogs', 'JS alert / confirm / prompt (zero deadlock)', async () => {
-      await daemon.handleAct({ tabId: mainTabId, steps: [{ action: 'click', selector: '#alertBtn' }, { action: 'dialog', accept: true }], returnView: 'none', clientId: 'suite' });
+    await cap('js_dialogs', 'JS alert / confirm / prompt (both orders, zero deadlock)', async () => {
+      await daemon.handleAct({ tabId: mainTabId, steps: [{ action: 'dialog', accept: true }, { action: 'click', selector: '#alertBtn' }], returnView: 'none', clientId: 'suite' });
       await daemon.handleAct({ tabId: mainTabId, steps: [{ action: 'click', selector: '#confirmBtn' }, { action: 'dialog', accept: false }], returnView: 'none', clientId: 'suite' });
-      await daemon.handleAct({ tabId: mainTabId, steps: [{ action: 'click', selector: '#promptBtn' }, { action: 'dialog', accept: true, promptText: '42' }], returnView: 'none', clientId: 'suite' });
+      await daemon.handleAct({ tabId: mainTabId, steps: [{ action: 'dialog', accept: true, promptText: '42' }, { action: 'click', selector: '#promptBtn' }], returnView: 'none', clientId: 'suite' });
       const out = await daemon.handleView({ tabId: mainTabId, mode: 'text', selector: '#dlgOut', clientId: 'suite' });
       assert.match(out.text, /prompt:42/);
-      return 'alert + confirm + prompt ok';
+      return 'pre-armed & post-armed ok';
     });
 
     await cap('upload_and_drag', 'File upload + HTML5 drag & drop + pointer drag', async () => {

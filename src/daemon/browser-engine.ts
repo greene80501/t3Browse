@@ -2142,9 +2142,23 @@ export class BrowserEngine {
         for (let i = 0; i < steps.length; i++) {
           const step = steps[i]!;
           const nextStep = steps[i + 1];
-          const expectDialog = step.action !== 'dialog' && nextStep?.action === 'dialog';
+
+          // Support Playwright-style `[dialog, ..., click]` pre-arming in addition to `[click, dialog]`
+          if (step.action === 'dialog' && !rt.pendingDialog && i < steps.length - 1) {
+            await this.ensurePageDomain(tabId);
+            rt.preArmedDialog = {
+              accept: step.accept !== false,
+              promptText: step.promptText,
+            };
+            stepOutputs.push(`dialog pre-armed (${step.accept !== false ? 'accept' : 'dismiss'})`);
+            continue;
+          }
+
+          const armedBeforeStep = rt.preArmedDialog;
+          const armedFromNext = !armedBeforeStep && step.action !== 'dialog' && nextStep?.action === 'dialog';
+          const expectDialog = Boolean(armedBeforeStep) || armedFromNext;
           // Pre-arm dialog handler if the immediately following step is `dialog`, preventing click deadlock!
-          if (expectDialog) {
+          if (armedFromNext && nextStep) {
             await this.ensurePageDomain(tabId);
             rt.preArmedDialog = {
               accept: nextStep.accept !== false,
@@ -2154,13 +2168,19 @@ export class BrowserEngine {
           const summary = await this.runSingleStep(tabId, step, expectDialog, batchStartedAt);
           stepOutputs.push(summary);
 
-          if (nextStep?.action === 'dialog' && rt.preArmedDialog === undefined) {
+          if (armedBeforeStep && rt.preArmedDialog === undefined) {
+            stepOutputs.push(`dialog ${armedBeforeStep.accept ? 'accepted' : 'dismissed'} (handled inline)`);
+            continue;
+          }
+          if (armedFromNext && nextStep && rt.preArmedDialog === undefined) {
             // Pre-armed handler already fired and handled the dialog during `step`!
             stepOutputs.push(`dialog ${nextStep.accept !== false ? 'accepted' : 'dismissed'} (handled inline)`);
             i++;
             continue;
           }
-          rt.preArmedDialog = undefined;
+          if (armedFromNext) {
+            rt.preArmedDialog = undefined;
+          }
 
           if (rt.pendingDialog && nextStep?.action !== 'dialog') {
             stepOutputs.push(
@@ -2170,6 +2190,7 @@ export class BrowserEngine {
           }
         }
       } finally {
+        rt.preArmedDialog = undefined;
         if (tempNetworkEnabled) {
           await this.cdp(tabId, 'Network.disable').catch(() => undefined);
           rt.networkEnabled = false;

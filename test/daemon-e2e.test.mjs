@@ -2084,3 +2084,82 @@ test('Push 4 safety controls: human-only /safety/* endpoints, presets, last-10 a
     await daemon.stop();
   }
 });
+
+test('act pre-arms dialog steps in either order ([dialog, click] and [click, dialog]) without leaking across batches', async () => {
+  const token = '4'.repeat(64);
+  const daemon = new T3BrowseDaemon({ token, writeStateFile: false, daemonIdleShutdownMs: 0 });
+  const port = await daemon.start(0);
+  const ext = new MockChromeExtension(port, token);
+
+  const handledDialogs = [];
+  const origHandleCdp = ext.handleCdp.bind(ext);
+  ext.handleCdp = (tabId, method, params) => {
+    if (method === 'Page.handleJavaScriptDialog') {
+      handledDialogs.push(params);
+      return {};
+    }
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+      // Simulate synchronous JS dialog opening during click
+      ext.emitEvent('cdp', {
+        tabId,
+        method: 'Page.javascriptDialogOpening',
+        params: { type: 'prompt', message: 'Enter code', defaultPrompt: '' },
+      });
+      return {};
+    }
+    return origHandleCdp(tabId, method, params);
+  };
+
+  try {
+    await ext.connect();
+    const opened = await daemon.handleTabs({ action: 'open', url: 'https://example.com', task: 'DlgOrder' });
+    const tabId = opened.tabId;
+
+    // 1. Playwright-style [dialog, click] order
+    const preOrder = await daemon.handleAct({
+      tabId,
+      steps: [
+        { action: 'dialog', accept: true, promptText: 'PRE-42' },
+        { action: 'click', selector: '#promptBtn' },
+      ],
+      returnView: 'none',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(preOrder.text, /dialog pre-armed \(accept\)/);
+    assert.match(preOrder.text, /dialog accepted \(handled inline\)/);
+    assert.equal(handledDialogs.length, 1);
+    assert.equal(handledDialogs[0].promptText, 'PRE-42');
+
+    // 2. Natural [click, dialog] order still works identically
+    const postOrder = await daemon.handleAct({
+      tabId,
+      steps: [
+        { action: 'click', selector: '#promptBtn' },
+        { action: 'dialog', accept: false },
+      ],
+      returnView: 'none',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(postOrder.text, /dialog dismissed \(handled inline\)/);
+    assert.equal(handledDialogs.length, 2);
+    assert.equal(handledDialogs[1].accept, false);
+
+    // 3. Multi-step [dialog, wait, click] keeps pre-arm across intermediate steps & clears on batch exit
+    const multiOrder = await daemon.handleAct({
+      tabId,
+      steps: [
+        { action: 'dialog', accept: true, promptText: 'MULTI-7' },
+        { action: 'wait', ms: 10 },
+        { action: 'click', selector: '#promptBtn' },
+      ],
+      returnView: 'none',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(multiOrder.text, /dialog accepted \(handled inline\)/);
+    assert.equal(handledDialogs.length, 3);
+    assert.equal(handledDialogs[2].promptText, 'MULTI-7');
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});
