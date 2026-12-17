@@ -66,6 +66,7 @@ export interface DaemonOptions {
   ownedIdleTtlMs?: number;
   clientExitGraceMs?: number;
   daemonIdleShutdownMs?: number;
+  statusWaitMs?: number;
   writeStateFile?: boolean;
 }
 
@@ -77,6 +78,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
   private readonly ownedIdleTtlMs: number;
   private readonly clientExitGraceMs: number;
   private readonly daemonIdleShutdownMs: number;
+  private readonly statusWaitMs: number;
   private readonly shouldWriteStateFile: boolean;
 
   private server: http.Server | null = null;
@@ -98,6 +100,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
   public readonly engine: BrowserEngine;
   public port = 0;
+  private startedAt = 0;
   private lastActivityAt = Date.now();
   private sweepInterval: ReturnType<typeof setInterval> | null = null;
   private closing = false;
@@ -110,6 +113,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     this.ownedIdleTtlMs = opts.ownedIdleTtlMs ?? Number(process.env.T3BROWSE_OWNED_IDLE_TTL_MS || DEFAULT_OWNED_IDLE_TTL_MS);
     this.clientExitGraceMs = opts.clientExitGraceMs ?? DEFAULT_CLIENT_EXIT_GRACE_MS;
     this.daemonIdleShutdownMs = opts.daemonIdleShutdownMs ?? Number(process.env.T3BROWSE_IDLE_SHUTDOWN_MS || DEFAULT_DAEMON_IDLE_SHUTDOWN_MS);
+    this.statusWaitMs = opts.statusWaitMs ?? 4000;
     this.shouldWriteStateFile = opts.writeStateFile ?? true;
     this.engine = new BrowserEngine(this);
   }
@@ -137,6 +141,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
       try {
         await this.bindOnPort(candidate);
         this.port = candidate === 0 ? (this.server!.address() as { port: number }).port : candidate;
+        this.startedAt = Date.now();
         if (this.shouldWriteStateFile) {
           writeDaemonState({
             pid: process.pid,
@@ -829,6 +834,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
   public async handleManage(input: ManageToolInput): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
     if (input.action === 'status') {
+      // Avoid false "NOT CONNECTED" right after cold daemon boot while Chrome's MV3 worker reconnects
+      if (!this.isConnected() && this.statusWaitMs > 0) {
+        const freshlyStarted = Date.now() - this.startedAt < 10_000;
+        const waitMs = freshlyStarted ? this.statusWaitMs : Math.min(this.statusWaitMs, 1000);
+        await this.waitForExtension(waitMs).catch(() => undefined);
+      }
       const extStatus: ExtensionStatus = this.isConnected()
         ? await this.call<ExtensionStatus>('status').catch(() => ({
             connected: false,
@@ -847,7 +858,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
       const lines = [
         `t3Browse daemon v${APP_VERSION} (${APP_BUILD_HASH}) on 127.0.0.1:${this.port}`,
-        `Extension: ${extStatus.connected ? `connected (${extStatus.extensionId ?? this.extInfo.extensionId})` : 'NOT CONNECTED (open Chrome with dist/extension loaded)'}`,
+        `Extension: ${extStatus.connected ? `connected (${extStatus.extensionId ?? this.extInfo.extensionId})` : 'NOT CONNECTED yet (calling `tabs` waits up to 35s for Chrome to wake; otherwise load dist/extension in chrome://extensions)'}`,
         `Mode: ${this.hasScriptingOps() ? `Hybrid Quiet Mode (chrome.scripting default; ${Math.round(this.cdpIdleDetachMs / 1000)}s CDP auto-detach)` : `CDP Mode (${Math.round(this.cdpIdleDetachMs / 1000)}s auto-detach; reload extension for Quiet Mode)`}`,
         `Safety: ${extStatus.paused ? 'PAUSED (resume in Chrome toolbar popup or `t3browse resume`)' : 'active'} | protected domains: ${extStatus.protectedDomains?.length ?? 0}${extStatus.protectedDomains?.length ? ` (${extStatus.protectedDomains.slice(0, 5).join(', ')})` : ''}`,
         `Active tabs: ${extStatus.ownedTabIds.length} owned, ${extStatus.borrowedTabIds.length} borrowed, ${extStatus.attachedTabIds.length} debugger-attached`,

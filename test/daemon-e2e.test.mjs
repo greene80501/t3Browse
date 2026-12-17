@@ -2218,3 +2218,24 @@ test('standalone lightweight dist/mcp.mjs entrypoint boots cleanly and is <15% t
     ]);
   }
 });
+
+test('manage status waits briefly on cold daemon boot instead of falsely reporting NOT CONNECTED', async () => {
+  const token = '5'.repeat(64);
+  const daemon = new T3BrowseDaemon({ token, writeStateFile: false, daemonIdleShutdownMs: 0, statusWaitMs: 1500 });
+  const port = await daemon.start(0);
+  const ext = new MockChromeExtension(port, token);
+
+  try {
+    // Connect Chrome extension 180ms AFTER manage({ action: "status" }) is called
+    setTimeout(() => {
+      void ext.connect();
+    }, 180);
+
+    const st = await daemon.handleManage({ action: 'status', clientId: 'cold-status' });
+    assert.match(st.text, /Extension: connected/);
+    assert.equal(st.data.extension.connected, true);
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});
