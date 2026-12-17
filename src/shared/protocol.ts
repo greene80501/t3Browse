@@ -19,6 +19,7 @@ export interface ChromeTabInfo {
   title: string;
   active: boolean;
   pinned: boolean;
+  status?: string;
   auditing?: boolean;
   groupId: number;
   groupTitle?: string;

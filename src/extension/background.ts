@@ -585,6 +585,7 @@ function toTabInfo(tab: chrome.tabs.Tab, groupMap: Map<number, chrome.tabGroups.
     title: tab.title ?? '',
     active: Boolean(tab.active),
     pinned: Boolean(tab.pinned),
+    status: tab.status,
     groupId: tab.groupId ?? chrome.tabGroups.TAB_GROUP_ID_NONE,
     groupTitle: group?.title || undefined,
     groupColor: group?.color as ChromeGroupColor | undefined,
@@ -640,6 +641,17 @@ async function placeOwnedTabInTaskGroup(
   color?: ChromeGroupColor,
   collapsed?: boolean,
 ): Promise<{ groupId: number; color: ChromeGroupColor }> {
+  // Lock-free fast path when this task's Chrome tab group already exists in the target window
+  const fastTracked = state.taskGroups[task];
+  if (fastTracked && fastTracked.windowId === windowId) {
+    try {
+      await chrome.tabs.group({ tabIds: [tabId], groupId: fastTracked.groupId });
+      return { groupId: fastTracked.groupId, color: fastTracked.color };
+    } catch {
+      // Group may have been removed or moved — fall through to synchronized path
+    }
+  }
+
   return withGroupLock(task, async () => {
     const chosenColor = color ?? state.taskGroups[task]?.color ?? pickTaskColor(task);
 
@@ -805,19 +817,21 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
     createdAt: now,
     lastUsedAt: now,
   };
-  await saveState();
 
-  await placeOwnedTabInTaskGroup(tabId, actualWindowId, task, color, collapsed);
-
-  if (params.waitForLoad !== false && !isRestrictedChromeUrl(url)) {
-    await waitForTabComplete(tabId, url, 10_000);
-  }
+  // Run state persistence, tab-group placement, and initial page load concurrently
+  await Promise.all([
+    saveState(),
+    placeOwnedTabInTaskGroup(tabId, actualWindowId, task, color, collapsed),
+    params.waitForLoad !== false && !isRestrictedChromeUrl(url)
+      ? waitForTabComplete(tabId, url, 10_000)
+      : Promise.resolve(),
+  ]);
 
   if (params.attach === true && !isRestrictedChromeUrl(url)) {
     await ensureAttached(tabId).catch(() => undefined);
   }
 
-  await updateBadge();
+  void updateBadge();
   const [freshTab, groupMap] = await Promise.all([chrome.tabs.get(tabId), getGroupMap()]);
   return toTabInfo(freshTab, groupMap);
 }

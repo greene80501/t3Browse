@@ -592,7 +592,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         client.tasks.add(task);
         this.touchTab(info.tabId, 'owned', input.keepOpen ?? false);
 
-        if (url !== 'about:blank') {
+        if (url !== 'about:blank' && !(info.status === 'complete' && info.url && info.url !== 'about:blank')) {
           await this.engine.waitForLoadState(info.tabId, 'domcontentloaded', 3000, true).catch(() => undefined);
         }
 

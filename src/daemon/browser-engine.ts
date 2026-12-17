@@ -1480,6 +1480,11 @@ export class BrowserEngine {
       await this.ensurePageDomain(tabId).catch(() => undefined);
     }
     const deadline = Date.now() + timeoutMs;
+    let pollAttempt = 0;
+    const nextLoadDelay = () => {
+      const steps = [25, 40, 65, 100];
+      return steps[Math.min(pollAttempt++, steps.length - 1)]!;
+    };
     while (Date.now() < deadline) {
       if (rt.pendingDialog) return;
       try {
@@ -1494,7 +1499,7 @@ export class BrowserEngine {
             );
         const ready = info?.ready;
         if (avoidBlank && info?.href === 'about:blank') {
-          await sleep(100);
+          await sleep(nextLoadDelay());
           continue;
         }
         if (state === 'domcontentloaded' && (ready === 'interactive' || ready === 'complete')) {
@@ -1512,7 +1517,7 @@ export class BrowserEngine {
       } catch {
         // Page might be mid-navigation
       }
-      await sleep(120);
+      await sleep(nextLoadDelay());
     }
   }
 
