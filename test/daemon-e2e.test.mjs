@@ -2239,3 +2239,24 @@ test('manage status waits briefly on cold daemon boot instead of falsely reporti
     await daemon.stop();
   }
 });
+
+test('daemon stays resident by default (0ms idle shutdown) and honors T3BROWSE_IDLE_SHUTDOWN_MS override', async () => {
+  const prevEnv = process.env.T3BROWSE_IDLE_SHUTDOWN_MS;
+  try {
+    delete process.env.T3BROWSE_IDLE_SHUTDOWN_MS;
+    const resident = new T3BrowseDaemon({ token: '6'.repeat(64), writeStateFile: false });
+    assert.equal(resident.daemonIdleShutdownMs, 0);
+
+    process.env.T3BROWSE_IDLE_SHUTDOWN_MS = '60000';
+    const override = new T3BrowseDaemon({ token: '6'.repeat(64), writeStateFile: false });
+    assert.equal(override.daemonIdleShutdownMs, 60000);
+
+    // Built extension background bundle must contain staggered keepalive alarm scheduling
+    const bgSrc = fs.readFileSync(path.resolve('dist/extension/background.js'), 'utf8');
+    assert.match(bgSrc, /t3browse-keepalive/);
+    assert.match(bgSrc, /delayInMinutes/);
+  } finally {
+    if (prevEnv === undefined) delete process.env.T3BROWSE_IDLE_SHUTDOWN_MS;
+    else process.env.T3BROWSE_IDLE_SHUTDOWN_MS = prevEnv;
+  }
+});

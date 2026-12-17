@@ -55,6 +55,7 @@ interface SafetySettings {
 const STORAGE_KEY = 't3browse_state_v1';
 const SAFETY_STORAGE_KEY = 't3browse_safety_v1';
 const KEEPALIVE_ALARM = 't3browse-keepalive';
+const KEEPALIVE_STAGGER_COUNT = 3;
 const ALLOWED_WHEN_PAUSED = new Set<string>([
   'status',
   'tabs.list',
@@ -1810,9 +1811,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 
-// MV3 Keepalive Alarm & Lifecycle Hooks
+// MV3 Keepalive Alarms & Lifecycle Hooks
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === KEEPALIVE_ALARM) {
+  if (alarm.name === KEEPALIVE_ALARM || alarm.name.startsWith(`${KEEPALIVE_ALARM}-`)) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       wakeAndConnectPrimary();
     } else {
@@ -1822,7 +1823,27 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 function ensureAlarm(): void {
-  void chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  void chrome.alarms
+    .getAll()
+    .then((existing) => {
+      const names = new Set(existing.map((a) => a.name));
+      if (names.has(KEEPALIVE_ALARM)) {
+        void chrome.alarms.clear(KEEPALIVE_ALARM);
+      }
+      for (let i = 0; i < KEEPALIVE_STAGGER_COUNT; i++) {
+        const name = `${KEEPALIVE_ALARM}-${i}`;
+        if (!names.has(name)) {
+          // Stagger 3 alarms 10s apart (30s, 40s, 50s — all >= 0.5m Chrome minimum so Chrome keeps them phased)
+          void chrome.alarms.create(name, {
+            delayInMinutes: 0.5 + i / 6,
+            periodInMinutes: 0.5,
+          });
+        }
+      }
+    })
+    .catch(() => {
+      void chrome.alarms.create(`${KEEPALIVE_ALARM}-0`, { delayInMinutes: 0.5, periodInMinutes: 0.5 });
+    });
 }
 
 chrome.runtime.onInstalled.addListener(() => {

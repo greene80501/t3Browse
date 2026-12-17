@@ -112,7 +112,11 @@ export class T3BrowseDaemon implements ExtensionBridge {
     this.borrowedIdleDetachMs = opts.borrowedIdleDetachMs ?? Number(process.env.T3BROWSE_BORROWED_DETACH_MS || DEFAULT_BORROWED_DETACH_IDLE_MS);
     this.ownedIdleTtlMs = opts.ownedIdleTtlMs ?? Number(process.env.T3BROWSE_OWNED_IDLE_TTL_MS || DEFAULT_OWNED_IDLE_TTL_MS);
     this.clientExitGraceMs = opts.clientExitGraceMs ?? DEFAULT_CLIENT_EXIT_GRACE_MS;
-    this.daemonIdleShutdownMs = opts.daemonIdleShutdownMs ?? Number(process.env.T3BROWSE_IDLE_SHUTDOWN_MS || DEFAULT_DAEMON_IDLE_SHUTDOWN_MS);
+    const envIdle = process.env.T3BROWSE_IDLE_SHUTDOWN_MS?.trim();
+    const parsedEnvIdle = envIdle !== undefined && envIdle !== '' ? Number(envIdle) : NaN;
+    this.daemonIdleShutdownMs =
+      opts.daemonIdleShutdownMs ??
+      (Number.isFinite(parsedEnvIdle) && parsedEnvIdle >= 0 ? parsedEnvIdle : DEFAULT_DAEMON_IDLE_SHUTDOWN_MS);
     this.statusWaitMs = opts.statusWaitMs ?? 4000;
     this.shouldWriteStateFile = opts.writeStateFile ?? true;
     this.engine = new BrowserEngine(this);
@@ -390,7 +394,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     });
   }
 
-  private waitForExtension(timeoutMs = 35_000): Promise<void> {
+  private waitForExtension(timeoutMs = 45_000): Promise<void> {
     if (this.isConnected()) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -406,7 +410,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
   }
 
   public async call<T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs = 30_000): Promise<T> {
-    await this.waitForExtension(35_000);
+    await this.waitForExtension(45_000);
     if (!this.isConnected()) {
       throw new Error('Chrome extension is not connected.');
     }
