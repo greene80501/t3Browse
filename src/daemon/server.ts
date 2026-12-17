@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
+  APP_BUILD_HASH,
   APP_VERSION,
   clearDaemonStateIfOwned,
   DEFAULT_BORROWED_DETACH_IDLE_MS,
@@ -122,6 +123,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
             pid: process.pid,
             port: this.port,
             version: APP_VERSION,
+            buildHash: APP_BUILD_HASH,
             startedAt: Date.now(),
           });
         }
@@ -785,7 +787,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
           };
 
       const lines = [
-        `t3Browse daemon v${APP_VERSION} on 127.0.0.1:${this.port}`,
+        `t3Browse daemon v${APP_VERSION} (${APP_BUILD_HASH}) on 127.0.0.1:${this.port}`,
         `Extension: ${extStatus.connected ? `connected (${extStatus.extensionId ?? this.extInfo.extensionId})` : 'NOT CONNECTED (open Chrome with dist/extension loaded)'}`,
         `Active tabs: ${extStatus.ownedTabIds.length} owned, ${extStatus.borrowedTabIds.length} borrowed, ${extStatus.attachedTabIds.length} debugger-attached`,
       ];
@@ -795,7 +797,10 @@ export class T3BrowseDaemon implements ExtensionBridge {
             extStatus.taskGroups.map((g) => `"${g.task}" (${g.tabIds.length})`).join(', '),
         );
       }
-      return { text: lines.join('\n'), data: { daemonPort: this.port, daemonVersion: APP_VERSION, extension: extStatus } };
+      return {
+        text: lines.join('\n'),
+        data: { daemonPort: this.port, daemonVersion: APP_VERSION, buildHash: APP_BUILD_HASH, extension: extStatus },
+      };
     }
 
     const tabId = this.resolveTabForClient(input.tabId, client);
@@ -817,6 +822,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
       this.sendJson(res, 200, {
         ok: true,
         version: APP_VERSION,
+        buildHash: APP_BUILD_HASH,
         pid: process.pid,
         port: this.port,
         extensionConnected: this.isConnected(),

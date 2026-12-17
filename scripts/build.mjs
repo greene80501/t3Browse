@@ -149,8 +149,31 @@ function generateIconPng(size) {
   return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
+function computeSourceBuildHash(srcDir) {
+  const hash = crypto.createHash('sha256');
+  const walk = (dir) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name === 'icons') continue;
+        walk(full);
+      } else if (/\.(ts|json|html)$/.test(e.name)) {
+        const rel = path.relative(srcDir, full).replace(/\\/g, '/');
+        hash.update(rel + '\n');
+        hash.update(fs.readFileSync(full, 'utf8').replace(/\r\n/g, '\n'));
+        hash.update('\n');
+      }
+    }
+  };
+  walk(srcDir);
+  return hash.digest('hex').slice(0, 12);
+}
+
 async function main() {
   fs.mkdirSync(iconsDir, { recursive: true });
+  const buildHash = computeSourceBuildHash(path.join(rootDir, 'src'));
+  const buildDefine = { __T3BROWSE_BUILD_HASH__: JSON.stringify(buildHash) };
 
   // 1. Validate pinned manifest key
   const manifestPath = path.join(rootDir, 'src', 'extension', 'manifest.json');
@@ -170,6 +193,7 @@ async function main() {
     target: 'node22',
     packages: 'external',
     sourcemap: true,
+    define: buildDefine,
   });
 
   await esbuild.build({
@@ -181,7 +205,11 @@ async function main() {
     target: 'node22',
     packages: 'external',
     sourcemap: true,
+    define: buildDefine,
   });
+
+  // 2b. Write build hash next to dist/bin.mjs so long-lived MCP processes compare against disk, not stale memory
+  fs.writeFileSync(path.join(distDir, 'build-hash.txt'), buildHash + '\n', 'utf8');
 
   // 3. Bundle Chrome MV3 extension background worker & popup
   await esbuild.build({
@@ -229,6 +257,7 @@ async function main() {
   fs.writeFileSync(path.join(extDistDir, 'runtime-config.js'), runtimeConfig, { mode: 0o600 });
 
   console.log(`Built t3Browse -> ${distDir}`);
+  console.log(`  Build hash:   ${buildHash}`);
   console.log(`  Extension ID: ${derivedId}`);
   console.log(`  Extension:    ${extDistDir}`);
 }

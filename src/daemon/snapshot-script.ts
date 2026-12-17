@@ -13,21 +13,38 @@ export interface SnapshotOptions {
   scope?: 'auto' | 'main' | 'full';
   interactiveOnly?: boolean;
   maxChars?: number;
+  startRefSeq?: number;
 }
 
 export interface SnapshotPayload {
   url: string;
   title: string;
   viewport: { width: number; height: number; scrollX: number; scrollY: number; scrollHeight: number };
+  refStart?: number;
+  refEnd?: number;
   refCount: number;
   truncated: boolean;
+  hasCrossOriginIframes?: boolean;
   scopedTo?: string;
   omittedSummary?: string;
   text: string;
+  bodyLines?: string[];
 }
+
+export type ResolveFailureReason =
+  | 'stale_ref'
+  | 'not_found'
+  | 'invalid_selector'
+  | 'invalid_target'
+  | 'hidden'
+  | 'disabled'
+  | 'occluded'
+  | 'not_select'
+  | 'option_not_found';
 
 export interface ResolvedElementInfo {
   ok: boolean;
+  reason?: ResolveFailureReason;
   error?: string;
   x: number;
   y: number;
@@ -43,6 +60,20 @@ export interface ResolvedElementInfo {
   checked?: boolean;
   isContentEditable?: boolean;
   occludedBy?: string;
+}
+
+export interface ScrollResultInfo {
+  ok: boolean;
+  reason?: ResolveFailureReason;
+  error?: string;
+  mode: 'intoView' | 'container';
+  target: string;
+  dx: number;
+  dy: number;
+  scrollPos: number;
+  maxScroll: number;
+  pct: number;
+  atEdge: 'top' | 'bottom' | 'left' | 'right' | null;
 }
 
 /**
@@ -108,6 +139,31 @@ const SHARED_DOM_HELPERS = `
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0 && style.overflow === 'hidden') return false;
     return true;
+  };
+
+  // Looser actionability visibility check (Playwright-style): allows opacity:0 & aria-hidden inputs
+  // behind custom-styled checkboxes/radios while still blocking display:none, visibility:hidden, and 0x0 boxes.
+  const isActionableVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (SKIP_TAGS.has(el.tagName)) return false;
+    if (el.hidden) return false;
+    if (typeof el.checkVisibility === 'function') {
+      try {
+        if (el.checkVisibility({ visibilityProperty: true })) {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        }
+        const win = el.ownerDocument?.defaultView || window;
+        const style = win.getComputedStyle(el);
+        return style?.display === 'contents' && style.visibility !== 'hidden';
+      } catch {}
+    }
+    const win = el.ownerDocument?.defaultView || window;
+    const style = win.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+    if (style.display === 'contents') return true;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   };
 
   const hasOwnRect = (el) => {
@@ -411,14 +467,15 @@ export function buildSnapshotExpression(opts: SnapshotOptions): string {
     find: opts.find ?? null,
     scope: opts.scope ?? 'auto',
     interactiveOnly: Boolean(opts.interactiveOnly),
-    maxChars: Math.max(1000, Math.min(opts.maxChars ?? 10000, 100000)),
+    maxChars: Math.max(500, Math.min(opts.maxChars ?? 10000, 100000)),
+    startRefSeq: Math.max(0, Math.floor(opts.startRefSeq ?? 0)),
   });
 
   return `(() => {
     const cfg = ${config};
     ${SHARED_DOM_HELPERS}
     const store = (globalThis.__t3bRefs = new Map());
-    let refSeq = 0;
+    let refSeq = cfg.startRefSeq;
 
     const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
     const LANDMARK_TAGS = new Set(['MAIN', 'NAV', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'DIALOG', 'SECTION', 'ARTICLE']);
@@ -428,9 +485,9 @@ export function buildSnapshotExpression(opts: SnapshotOptions): string {
       const t = (el.getAttribute('type') || '').toLowerCase();
       if (t === 'password') return true;
       const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-      if (ac.includes('password') || ac.includes('one-time-code')) return true;
+      if (/password|one-time-code|cc-(number|csc|exp)/.test(ac)) return true;
       const nm = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '')).toLowerCase();
-      return /(passwd|password|secret|otp|token)/.test(nm);
+      return /(passwd|password|secret|otp|token|card.?num|cardnumber|cvc|cvv|csc|ccnum)/.test(nm);
     };
 
     const formatInteractive = (el, ref) => {
@@ -543,6 +600,7 @@ export function buildSnapshotExpression(opts: SnapshotOptions): string {
     let truncated = false;
     let visitedNodes = 0;
     let omittedFooter = false;
+    let hasCrossOriginIframes = false;
     const MAX_VISITED = 15000;
     const findNeedle = cfg.find ? String(cfg.find).trim().toLowerCase() : null;
 
@@ -614,17 +672,23 @@ export function buildSnapshotExpression(opts: SnapshotOptions): string {
 
         if (tag === 'IFRAME' && frameDepth < 3) {
           const src = compactHref(el.getAttribute('src') || el.getAttribute('title') || '', 60);
+          let doc = null;
           try {
-            const doc = el.contentDocument;
-            if (doc && doc.body) {
-              pushLine(indent + '<iframe' + (src ? ' ' + JSON.stringify(src) : '') + '>');
-              walk(doc.body, depth + 1, frameDepth + 1);
-              return;
-            }
+            doc = el.contentDocument;
           } catch {
-            pushLine(indent + '<cross-origin-iframe' + (src ? ' ' + JSON.stringify(src) : '') + '>');
+            doc = null;
+          }
+          if (doc && doc.body) {
+            pushLine(indent + '<iframe' + (src ? ' ' + JSON.stringify(src) : '') + '>');
+            walk(doc.body, depth + 1, frameDepth + 1);
             return;
           }
+          const ir = el.getBoundingClientRect();
+          if (ir.width >= 40 && ir.height >= 40) {
+            hasCrossOriginIframes = true;
+          }
+          pushLine(indent + '<cross-origin-iframe' + (src ? ' ' + JSON.stringify(src) : '') + '>');
+          return;
         }
 
         if (isInteractive(el)) {
@@ -715,7 +779,7 @@ export function buildSnapshotExpression(opts: SnapshotOptions): string {
 
     const header = [
       '# ' + clean(document.title || '(untitled)', 120) + ' — ' + compactPageUrl(location.href, 96),
-      'viewport: ' + innerWidth + 'x' + innerHeight + ' | scroll: ' + Math.round(scrollY) + '/' + Math.max(0, document.documentElement.scrollHeight - innerHeight) + ' | refs: ' + refSeq + (findNeedle ? ' | find: ' + JSON.stringify(cfg.find) : ''),
+      'viewport: ' + innerWidth + 'x' + innerHeight + ' | scroll: ' + Math.round(scrollY) + '/' + Math.max(0, document.documentElement.scrollHeight - innerHeight) + ' | refs: ' + (refSeq - cfg.startRefSeq) + (findNeedle ? ' | find: ' + JSON.stringify(cfg.find) : ''),
     ];
     if (omittedSummary) header.push('note: ' + omittedSummary);
     if (truncated) header.push('truncated: output reached maxChars=' + cfg.maxChars + ' (pass section/selector/find or raise maxChars)');
@@ -730,10 +794,14 @@ export function buildSnapshotExpression(opts: SnapshotOptions): string {
         scrollY: Math.round(scrollY),
         scrollHeight: document.documentElement.scrollHeight,
       },
-      refCount: refSeq,
+      refStart: cfg.startRefSeq + 1,
+      refEnd: refSeq,
+      refCount: refSeq - cfg.startRefSeq,
       truncated,
+      hasCrossOriginIframes,
       scopedTo,
       omittedSummary,
+      bodyLines: lines,
       text: header.join('\\n') + '\\n\\n' + (lines.length ? lines.join('\\n') : (findNeedle ? '(no matches for ' + JSON.stringify(cfg.find) + ')' : '')),
     };
   })()`;
@@ -795,25 +863,33 @@ export function buildResolveTargetExpression(target: {
       const store = globalThis.__t3bRefs;
       el = store ? store.get(cfg.ref) : null;
       if (!el || !el.isConnected) {
-        return { ok: false, error: 'Ref ' + cfg.ref + ' is stale or not found. Take a fresh snapshot.' };
+        return { ok: false, reason: 'stale_ref', error: 'Ref ' + cfg.ref + ' is stale or not found. Take a fresh snapshot.' };
       }
     } else if (cfg.section) {
       el = resolveSectionElement(cfg.section);
       if (!el) {
-        return { ok: false, error: 'Section not found: ' + cfg.section };
+        return { ok: false, reason: 'not_found', error: 'Section not found: ' + cfg.section };
       }
     } else if (cfg.selector) {
-      el = findDeepSelector(cfg.selector);
+      try {
+        el = findDeepSelector(cfg.selector);
+      } catch (err) {
+        return { ok: false, reason: 'invalid_selector', error: 'Invalid selector "' + cfg.selector + '": ' + (err?.message || err) };
+      }
       if (!el) {
-        return { ok: false, error: 'Element not found for selector: ' + cfg.selector };
+        return { ok: false, reason: 'not_found', error: 'Element not found for selector: ' + cfg.selector };
       }
     } else if (cfg.label || cfg.text || cfg.role) {
       el = findBySemanticTarget(cfg.label || cfg.text, cfg.role, cfg.forInput);
       if (!el) {
-        return { ok: false, error: 'No visible element matched ' + JSON.stringify({ label: cfg.label, text: cfg.text, role: cfg.role }) };
+        return { ok: false, reason: 'not_found', error: 'No visible element matched ' + JSON.stringify({ label: cfg.label, text: cfg.text, role: cfg.role }) };
       }
     } else {
-      return { ok: false, error: 'Provide ref, selector, label/text, or x/y coordinates.' };
+      return { ok: false, reason: 'invalid_target', error: 'Provide ref, selector, label/text, or x/y coordinates.' };
+    }
+
+    if (!cfg.section && !isActionableVisible(el)) {
+      return { ok: false, reason: 'hidden', error: 'Target element is not visible.' };
     }
 
     try {
@@ -833,7 +909,7 @@ export function buildResolveTargetExpression(target: {
 
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) {
-      return { ok: false, error: 'Target element has zero size (hidden or collapsed).' };
+      return { ok: false, reason: 'hidden', error: 'Target element has zero size (hidden or collapsed).' };
     }
 
     let offsetX = 0;
@@ -910,16 +986,27 @@ export function buildFillExpression(target: {
     let el = null;
     if (cfg.ref) {
       el = globalThis.__t3bRefs?.get(cfg.ref) ?? null;
-      if (!el || !el.isConnected) return { ok: false, error: 'Ref ' + cfg.ref + ' is stale. Take a fresh snapshot.' };
+      if (!el || !el.isConnected) return { ok: false, reason: 'stale_ref', error: 'Ref ' + cfg.ref + ' is stale. Take a fresh snapshot.' };
     } else if (cfg.selector) {
-      el = findDeepSelector(cfg.selector);
-      if (!el) return { ok: false, error: 'Element not found: ' + cfg.selector };
+      try {
+        el = findDeepSelector(cfg.selector);
+      } catch (err) {
+        return { ok: false, reason: 'invalid_selector', error: 'Invalid selector "' + cfg.selector + '": ' + (err?.message || err) };
+      }
+      if (!el) return { ok: false, reason: 'not_found', error: 'Element not found: ' + cfg.selector };
     } else if (cfg.label || cfg.text || cfg.role) {
       el = findBySemanticTarget(cfg.label || cfg.text, cfg.role, true);
-      if (!el) return { ok: false, error: 'Input not found for label/text: ' + (cfg.label || cfg.text) };
+      if (!el) return { ok: false, reason: 'not_found', error: 'Input not found for label/text: ' + (cfg.label || cfg.text) };
     } else {
       el = document.activeElement;
-      if (!el) return { ok: false, error: 'No target element specified and no activeElement.' };
+      if (!el) return { ok: false, reason: 'not_found', error: 'No target element specified and no activeElement.' };
+    }
+
+    if (!isActionableVisible(el)) {
+      return { ok: false, reason: 'hidden', error: 'Target input is not visible.' };
+    }
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+      return { ok: false, reason: 'disabled', error: 'Target input is disabled.' };
     }
 
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -979,15 +1066,26 @@ export function buildSelectExpression(target: {
   return `(() => {
     const cfg = ${payload};
     ${SHARED_DOM_HELPERS}
-    const el = cfg.ref
-      ? globalThis.__t3bRefs?.get(cfg.ref)
-      : cfg.selector
-        ? findDeepSelector(cfg.selector)
-        : cfg.label
-          ? findBySemanticTarget(cfg.label, 'select', true)
-          : null;
-    if (!el || !el.isConnected) return { ok: false, error: 'Select element not found.' };
-    if (el.tagName !== 'SELECT') return { ok: false, error: 'Target is not a <select> element (' + el.tagName + ').' };
+    let el = null;
+    if (cfg.ref) {
+      el = globalThis.__t3bRefs?.get(cfg.ref) ?? null;
+      if (!el || !el.isConnected) return { ok: false, reason: 'stale_ref', error: 'Ref ' + cfg.ref + ' is stale. Take a fresh snapshot.' };
+    } else if (cfg.selector) {
+      try {
+        el = findDeepSelector(cfg.selector);
+      } catch (err) {
+        return { ok: false, reason: 'invalid_selector', error: 'Invalid selector "' + cfg.selector + '": ' + (err?.message || err) };
+      }
+      if (!el) return { ok: false, reason: 'not_found', error: 'Select element not found: ' + cfg.selector };
+    } else if (cfg.label) {
+      el = findBySemanticTarget(cfg.label, 'select', true);
+      if (!el) return { ok: false, reason: 'not_found', error: 'Select element not found for label: ' + cfg.label };
+    } else {
+      return { ok: false, reason: 'invalid_target', error: 'Select element target required.' };
+    }
+    if (el.tagName !== 'SELECT') return { ok: false, reason: 'not_select', error: 'Target is not a <select> element (' + el.tagName + ').' };
+    if (!isActionableVisible(el)) return { ok: false, reason: 'hidden', error: 'Select element is not visible.' };
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { ok: false, reason: 'disabled', error: 'Select element is disabled.' };
 
     const opts = Array.from(el.options);
     const wanted = cfg.value.trim().toLowerCase();
@@ -1000,6 +1098,7 @@ export function buildSelectExpression(target: {
     if (!match) {
       return {
         ok: false,
+        reason: 'option_not_found',
         error: 'Option "' + cfg.value + '" not found. Available: ' + opts.slice(0, 12).map((o) => o.text.trim()).join(', '),
       };
     }
@@ -1008,6 +1107,269 @@ export function buildSelectExpression(target: {
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return { ok: true, selectedValue: match.value, selectedText: match.text.trim() };
+  })()`;
+}
+
+/**
+ * Smart scroll expression supporting:
+ * 1. Scroll-into-view when a target (ref/selector/label/text) is given without direction/delta
+ * 2. Targeted inner-container scrolling when a target + direction/delta is given
+ * 3. Automatic detection of open modal or primary nested overflow:auto/scroll container when
+ *    document.scrollingElement isn't scrollable (Gmail, Notion, Slack, LinkedIn modals, etc.)
+ * Returns honest scroll position, percentage, and top/bottom/left/right edge indicator.
+ */
+export function buildScrollExpression(opts: {
+  ref?: string;
+  selector?: string;
+  label?: string;
+  text?: string;
+  role?: string;
+  direction?: 'up' | 'down' | 'left' | 'right' | 'top' | 'bottom';
+  deltaX?: number;
+  deltaY?: number;
+}): string {
+  const payload = JSON.stringify({
+    ref: opts.ref ?? null,
+    selector: opts.selector ?? null,
+    label: opts.label ?? null,
+    text: opts.text ?? null,
+    role: opts.role ?? null,
+    direction: opts.direction ?? null,
+    deltaX: typeof opts.deltaX === 'number' ? opts.deltaX : null,
+    deltaY: typeof opts.deltaY === 'number' ? opts.deltaY : null,
+  });
+
+  return `(() => {
+    const cfg = ${payload};
+    ${SHARED_DOM_HELPERS}
+
+    const hasExplicitDelta = cfg.direction !== null || cfg.deltaX !== null || cfg.deltaY !== null;
+    const isHorizontal =
+      cfg.direction === 'left' ||
+      cfg.direction === 'right' ||
+      (cfg.deltaX !== null && cfg.deltaX !== 0 && (cfg.deltaY === null || cfg.deltaY === 0));
+
+    const htmlEl = document.documentElement;
+    const htmlStyle = getComputedStyle(htmlEl);
+    const bodyStyle = document.body ? getComputedStyle(document.body) : null;
+    const htmlOv = isHorizontal ? htmlStyle.overflowX : htmlStyle.overflowY;
+    const bodyOv = bodyStyle ? (isHorizontal ? bodyStyle.overflowX : bodyStyle.overflowY) : 'visible';
+    // Per CSS Overflow spec, the viewport propagates overflow from <html> unless it is 'visible', else <body>.
+    const viewportOv = htmlOv !== 'visible' ? htmlOv : bodyOv;
+    const docViewportLocked = viewportOv === 'hidden' || viewportOv === 'clip';
+    // When <html> sets overflow != visible (e.g. html{overflow:hidden} body{overflow:auto;height:100%}),
+    // <body> scrolls as a regular inner element rather than the window viewport.
+    const bodyIsInnerElement = htmlOv !== 'visible';
+
+    const describeEl = (el) => {
+      if (!el || el === document.documentElement || (el === document.scrollingElement && !docViewportLocked)) {
+        return 'window';
+      }
+      if (el === document.body && !bodyIsInnerElement) return 'window';
+      const tag = el.tagName.toLowerCase();
+      if (el.id) return tag + '#' + el.id.slice(0, 32);
+      if (typeof el.className === 'string' && el.className.trim()) {
+        const cls = el.className.trim().split(/\\s+/).slice(0, 2).join('.');
+        if (cls) return tag + '.' + cls.slice(0, 36);
+      }
+      return tag;
+    };
+
+    const canScrollEl = (el, horiz) => {
+      if (!el || el.nodeType !== 1) return false;
+      const win = el.ownerDocument?.defaultView || window;
+      const st = win.getComputedStyle(el);
+      if (!st) return false;
+      const ov = horiz ? st.overflowX : st.overflowY;
+      const isDocViewport =
+        el === document.documentElement ||
+        (el === document.scrollingElement && !bodyIsInnerElement) ||
+        (el === document.body && !bodyIsInnerElement);
+      if (!isDocViewport && ov !== 'auto' && ov !== 'scroll' && ov !== 'overlay') return false;
+      if (isDocViewport && (ov === 'hidden' || ov === 'clip')) return false;
+      const range = horiz ? (el.scrollWidth - el.clientWidth) : (el.scrollHeight - el.clientHeight);
+      return range > 4;
+    };
+
+    const findBestInnerScroller = (root, horiz) => {
+      let best = null;
+      let bestArea = 0;
+      const stack = [root];
+      let guard = 0;
+      while (stack.length && guard++ < 8000) {
+        const el = stack.pop();
+        if (!el || el.nodeType !== 1) continue;
+        if (!isVisible(el)) continue;
+        const win = el.ownerDocument?.defaultView || window;
+        const st = win.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        const visW = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+        const visH = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+
+        // Prune clipped subtrees smaller than 150x100 so 20k-node apps don't blow the node guard
+        if (
+          el !== root &&
+          st &&
+          st.display !== 'contents' &&
+          st.overflow !== 'visible' &&
+          st.overflowX !== 'visible' &&
+          st.overflowY !== 'visible' &&
+          (visW < 150 || visH < 100)
+        ) {
+          continue;
+        }
+
+        const allowBody = bodyIsInnerElement && el === document.body;
+        if ((el !== document.documentElement && (el !== document.body || allowBody)) && canScrollEl(el, horiz)) {
+          if (visW >= 150 && visH >= 100) {
+            const area = visW * visH;
+            if (area > bestArea) {
+              bestArea = area;
+              best = el;
+            }
+          }
+        }
+        if (el.shadowRoot) {
+          for (const c of el.shadowRoot.children) stack.push(c);
+        }
+        for (const c of el.children) stack.push(c);
+      }
+      return best;
+    };
+
+    // Resolve explicit target if provided
+    let targetEl = null;
+    const hasTarget = Boolean(cfg.ref || cfg.selector || cfg.label || cfg.text || cfg.role);
+    if (hasTarget) {
+      if (cfg.ref) {
+        targetEl = globalThis.__t3bRefs?.get(cfg.ref) ?? null;
+        if (!targetEl || !targetEl.isConnected) {
+          return { ok: false, reason: 'stale_ref', error: 'Ref ' + cfg.ref + ' is stale or not found.' };
+        }
+      } else if (cfg.selector) {
+        targetEl = resolveSectionElement(cfg.selector);
+        if (!targetEl) {
+          try {
+            targetEl = findDeepSelector(cfg.selector);
+          } catch (err) {
+            return { ok: false, reason: 'invalid_selector', error: 'Invalid selector "' + cfg.selector + '": ' + (err?.message || err) };
+          }
+        }
+        if (!targetEl) return { ok: false, reason: 'not_found', error: 'Element not found: ' + cfg.selector };
+      } else {
+        targetEl = resolveSectionElement(cfg.label || cfg.text) || findBySemanticTarget(cfg.label || cfg.text, cfg.role, false);
+        if (!targetEl) return { ok: false, reason: 'not_found', error: 'No visible element matched ' + (cfg.label || cfg.text) };
+      }
+
+      // If no direction/delta was given, simply scroll the element into view!
+      if (!hasExplicitDelta) {
+        try {
+          targetEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        } catch {
+          try { targetEl.scrollIntoView(); } catch {}
+        }
+        return {
+          ok: true,
+          mode: 'intoView',
+          target: describeEl(targetEl),
+          dx: 0,
+          dy: 0,
+          scrollPos: Math.round(scrollY),
+          maxScroll: Math.max(0, document.documentElement.scrollHeight - innerHeight),
+          pct: 0,
+          atEdge: null,
+        };
+      }
+    }
+
+    // Choose the scroll container
+    let scroller = null;
+    if (targetEl) {
+      let cur = targetEl;
+      while (cur && cur !== document.documentElement && (cur !== document.body || bodyIsInnerElement)) {
+        if (canScrollEl(cur, isHorizontal)) {
+          scroller = cur;
+          break;
+        }
+        cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+      }
+      if (!scroller) scroller = document.scrollingElement || document.documentElement;
+    } else {
+      // 1. Prefer a true modal dialog (:modal or aria-modal="true"), or any dialog only when viewport scrolling is locked
+      const dialogs = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]')).filter(isVisible);
+      for (let i = dialogs.length - 1; i >= 0; i--) {
+        const dlg = dialogs[i];
+        let isNativeModal = false;
+        try { isNativeModal = dlg.matches(':modal'); } catch {}
+        const isModalDialog = isNativeModal || dlg.getAttribute('aria-modal') === 'true' || docViewportLocked;
+        if (!isModalDialog) continue;
+        const dlgScroller = canScrollEl(dlg, isHorizontal) ? dlg : findBestInnerScroller(dlg, isHorizontal);
+        if (dlgScroller) {
+          scroller = dlgScroller;
+          break;
+        }
+      }
+      // 2. Otherwise use document scrollingElement if the viewport is genuinely scrollable on this axis
+      if (!scroller && !docViewportLocked) {
+        const docEl = document.scrollingElement || document.documentElement;
+        if (canScrollEl(docEl, isHorizontal)) {
+          scroller = docEl;
+        }
+      }
+      // 3. Fallback: auto-detect the largest visible inner scrollable container (including <body> when html has overflow!=visible)
+      if (!scroller) {
+        scroller = findBestInnerScroller(document.body || document.documentElement, isHorizontal) ||
+          document.scrollingElement ||
+          document.documentElement;
+      }
+    }
+
+    const isWindow = scroller === document.scrollingElement && !docViewportLocked && !(scroller === document.body && bodyIsInnerElement);
+    const beforeX = isWindow ? scrollX : scroller.scrollLeft;
+    const beforeY = isWindow ? scrollY : scroller.scrollTop;
+
+    const dx = cfg.deltaX ?? (cfg.direction === 'left' ? -450 : cfg.direction === 'right' ? 450 : 0);
+    const dy = cfg.deltaY ?? (cfg.direction === 'up' ? -600 : cfg.direction === 'down' || !isHorizontal ? 600 : 0);
+
+    if (cfg.direction === 'top') {
+      if (isWindow) window.scrollTo({ top: 0, behavior: 'instant' });
+      else scroller.scrollTop = 0;
+    } else if (cfg.direction === 'bottom') {
+      if (isWindow) window.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
+      else scroller.scrollTop = scroller.scrollHeight;
+    } else {
+      if (isWindow) window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+      else scroller.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    }
+
+    const afterX = Math.round(isWindow ? scrollX : scroller.scrollLeft);
+    const afterY = Math.round(isWindow ? scrollY : scroller.scrollTop);
+    const maxX = Math.max(0, Math.round(scroller.scrollWidth - (isWindow ? innerWidth : scroller.clientWidth)));
+    const maxY = Math.max(0, Math.round(scroller.scrollHeight - (isWindow ? innerHeight : scroller.clientHeight)));
+
+    const pos = isHorizontal ? afterX : afterY;
+    const max = isHorizontal ? maxX : maxY;
+    const pct = max > 0 ? Math.min(100, Math.max(0, Math.round((pos / max) * 100))) : 100;
+    let atEdge = null;
+    if (isHorizontal) {
+      if (max === 0 || pos <= 1) atEdge = 'left';
+      else if (pos >= max - 2) atEdge = 'right';
+    } else {
+      if (max === 0 || pos <= 1) atEdge = 'top';
+      else if (pos >= max - 2) atEdge = 'bottom';
+    }
+
+    return {
+      ok: true,
+      mode: 'container',
+      target: describeEl(scroller),
+      dx: Math.round(afterX - beforeX),
+      dy: Math.round(afterY - beforeY),
+      scrollPos: pos,
+      maxScroll: max,
+      pct,
+      atEdge,
+    };
   })()`;
 }
 

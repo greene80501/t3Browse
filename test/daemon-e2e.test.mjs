@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
-import { T3BrowseDaemon, PINNED_EXTENSION_ID } from '../dist/lib.mjs';
+import {
+  APP_BUILD_HASH,
+  ensureDaemonRunning,
+  isDaemonCurrent,
+  PINNED_EXTENSION_ID,
+  readDiskBuildHash,
+  T3BrowseDaemon,
+} from '../dist/lib.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const binPath = path.resolve(__dirname, '..', 'dist', 'bin.mjs');
@@ -629,4 +639,420 @@ test('MCP stdio server supports standard (5 tools), ultra (2 tools), and granula
   assert.ok(granNames.includes('read_tables'));
   assert.ok(granNames.includes('read_links'));
   assert.ok(granNames.includes('find_in_page'));
+});
+
+test('daemon health exposes buildHash, auto-wait retries transient states & fails fast on stale refs, and cross-origin OOPiFs skip ad frames while offsetting clicks', async () => {
+  const token = 'b'.repeat(64);
+  const daemon = new T3BrowseDaemon({
+    token,
+    writeStateFile: false,
+    daemonIdleShutdownMs: 0,
+  });
+  const port = await daemon.start(0);
+  const ext = new MockChromeExtension(port, token);
+
+  let transientCalls = 0;
+  let oopifEvalCalls = [];
+  let oopifWorldOpts = [];
+  let oopifScrollCalled = false;
+  let oopifUploadFiles = null;
+  let mainHydrateCalls = 0;
+  let hangIframeSession = false;
+  let includePlaceholderInSnap = true;
+  let detachNextOopifCall = false;
+  const origHandleCdp = ext.handleCdp.bind(ext);
+  ext.handleCdp = (tabId, method, params) => {
+    if (method === 'Target.setAutoAttach') {
+      // Simulate 1 real cross-origin widget iframe + 1 ad tracker iframe (must be ignored!)
+      setTimeout(() => {
+        ext.emitEvent('cdp', {
+          tabId,
+          method: 'Target.attachedToTarget',
+          params: {
+            sessionId: 'sid-ad',
+            targetInfo: { targetId: 'frame-ad', type: 'iframe', url: 'https://googleads.g.doubleclick.net/pagead/ads' },
+          },
+        });
+        ext.emitEvent('cdp', {
+          tabId,
+          method: 'Target.attachedToTarget',
+          params: {
+            sessionId: 'sid-widget',
+            targetInfo: { targetId: 'frame-widget', type: 'iframe', url: 'https://checkout.stripe.com/pay' },
+          },
+        });
+      }, 5);
+      return {};
+    }
+    if (method === 'DOM.getFrameOwner') {
+      return { backendNodeId: params.frameId === 'frame-widget' ? 77 : 0 };
+    }
+    if (method === 'DOM.resolveNode') {
+      return { object: { objectId: 'iframe-obj-77' } };
+    }
+    if (method === 'Runtime.callFunctionOn') {
+      return { result: { value: { visible: true, left: 100, top: 200, width: 320, height: 180 } } };
+    }
+    if (method === 'Runtime.releaseObject') {
+      return {};
+    }
+    if (method === 'Target.sendMessageToTarget') {
+      const msg = JSON.parse(params.message);
+      oopifEvalCalls.push({ sessionId: params.sessionId, method: msg.method });
+      if (detachNextOopifCall) {
+        detachNextOopifCall = false;
+        setTimeout(() => {
+          ext.emitEvent('cdp', {
+            tabId,
+            method: 'Target.detachedFromTarget',
+            params: { sessionId: params.sessionId, targetId: 'frame-widget' },
+          });
+        }, 15);
+        return {};
+      }
+      if (hangIframeSession && msg.method === 'Runtime.evaluate') {
+        // Deliberately never reply to simulate a frozen OOPiF renderer
+        return {};
+      }
+      let reply;
+      if (msg.method === 'Page.createIsolatedWorld') {
+        oopifWorldOpts.push(msg.params);
+        reply = { id: msg.id, result: { executionContextId: 99 } };
+      } else if (msg.method === 'DOM.getDocument') {
+        reply = { id: msg.id, result: { root: { nodeId: 1 } } };
+      } else if (msg.method === 'DOM.requestNode') {
+        reply = { id: msg.id, result: { nodeId: 55 } };
+      } else if (msg.method === 'DOM.setFileInputFiles') {
+        oopifUploadFiles = msg.params.files;
+        reply = { id: msg.id, result: {} };
+      } else if (msg.method === 'Runtime.releaseObject') {
+        reply = { id: msg.id, result: {} };
+      } else if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        if (expr.includes('globalThis.__t3bRefs = new Map()')) {
+          reply = {
+            id: msg.id,
+            result: {
+              result: {
+                value: {
+                  url: 'https://checkout.stripe.com/pay',
+                  title: 'Stripe',
+                  viewport: { width: 320, height: 180, scrollX: 0, scrollY: 0, scrollHeight: 180 },
+                  refStart: 8,
+                  refEnd: 9,
+                  refCount: 2,
+                  truncated: false,
+                  bodyLines: ['[e8] input "Card"', '[e9] button "Pay $10"'],
+                  text: '# Stripe\nviewport: 320x180 | refs: 2\n\n[e8] input "Card"\n[e9] button "Pay $10"',
+                },
+              },
+            },
+          };
+        } else if (expr.includes('const findBestInnerScroller =')) {
+          oopifScrollCalled = true;
+          reply = {
+            id: msg.id,
+            result: {
+              result: {
+                value: { ok: true, mode: 'container', target: 'div.inner', dx: 0, dy: 200, scrollPos: 200, maxScroll: 400, pct: 50, atEdge: null },
+              },
+            },
+          };
+        } else if (expr.includes('globalThis.__t3bRefs?.get("e8")') && msg.params?.returnByValue === false) {
+          reply = { id: msg.id, result: { result: { objectId: 'oopif-file-obj' } } };
+        } else if (expr.includes('checkOcclusion')) {
+          if (expr.includes('"#delayed-btn"')) {
+            reply = { id: msg.id, result: { result: { value: { ok: false, reason: 'not_found', error: 'Not in iframe' } } } };
+          } else {
+            reply = {
+              id: msg.id,
+              result: {
+                result: { value: { ok: true, x: 50, y: 40, width: 80, height: 30, tagName: 'BUTTON' } },
+              },
+            };
+          }
+        } else {
+          reply = { id: msg.id, result: { result: { value: { ok: true } } } };
+        }
+      } else {
+        reply = { id: msg.id, result: {} };
+      }
+      setTimeout(() => {
+        ext.emitEvent('cdp', {
+          tabId,
+          method: 'Target.receivedMessageFromTarget',
+          params: { sessionId: params.sessionId, message: JSON.stringify(reply) },
+        });
+      }, 5);
+      return {};
+    }
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params.expression || '');
+      if (expr.includes('globalThis.__t3bRefs = new Map()')) {
+        const res = origHandleCdp(tabId, method, params);
+        if (res?.result?.value) {
+          res.result.value.hasCrossOriginIframes = true;
+          if (includePlaceholderInSnap) {
+            res.result.value.text += '\n<cross-origin-iframe "https://checkout.stripe.com/pay">';
+          }
+        }
+        return res;
+      }
+      if (expr.includes('"#stale-ref-test"') || expr.includes('"e999"')) {
+        return { result: { value: { ok: false, reason: 'stale_ref', error: 'Ref e999 is stale or not found.' } } };
+      }
+      if (expr.includes('"Sign in"')) {
+        mainHydrateCalls++;
+        if (mainHydrateCalls >= 3) {
+          return { result: { value: { ok: true, x: 11, y: 22, width: 80, height: 30, tagName: 'BUTTON', disabled: false } } };
+        }
+        return { result: { value: { ok: false, reason: 'not_found', error: 'Not mounted yet' } } };
+      }
+      if (expr.includes('Provide ref, selector') && expr.includes('"ref":null,"selector":null,"section":null,"label":null,"text":null,"role":null')) {
+        return { result: { value: { ok: false, reason: 'invalid_target', error: 'Provide ref, selector, label/text, or x/y coordinates.' } } };
+      }
+      if (expr.includes('"#delayed-btn"')) {
+        transientCalls++;
+        if (transientCalls === 1) {
+          return { result: { value: { ok: false, reason: 'not_found', error: 'Element not found' } } };
+        }
+        if (transientCalls === 2) {
+          return { result: { value: { ok: true, x: 20, y: 30, width: 80, height: 30, tagName: 'BUTTON', disabled: true } } };
+        }
+        return { result: { value: { ok: true, x: 20, y: 30, width: 80, height: 30, tagName: 'BUTTON', disabled: false } } };
+      }
+    }
+    return origHandleCdp(tabId, method, params);
+  };
+
+  try {
+    // 1. Health endpoint reports deterministic buildHash
+    const health = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
+    assert.equal(health.buildHash, APP_BUILD_HASH);
+    assert.match(health.buildHash, /^[a-f0-9]{12}$/);
+
+    await ext.connect();
+    const open = await daemon.handleTabs({ action: 'open', url: 'https://shop.example.com', task: 'Checkout' });
+    const tabId = open.tabId;
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 2. Snapshot inlines substantive OOPiF ("checkout.stripe.com") with sequential refs e8/e9,
+    //    NEVER touches ad frame, strips internal bodyLines, enforces grantUniveralAccess:false, and respects maxChars!
+    const snap = await daemon.handleView({ tabId, mode: 'snapshot', maxChars: 1000 });
+    assert.match(snap.text, /checkout\.stripe\.com\/pay/);
+    assert.match(snap.text, /\[e9\] button "Pay \$10"/);
+    assert.ok(snap.text.length <= 1000, `Merged snapshot (${snap.text.length}) must stay <= maxChars (1000)`);
+    assert.equal('bodyLines' in snap.data, false, 'bodyLines must be stripped from returned data');
+    assert.equal(oopifEvalCalls.some((c) => c.sessionId === 'sid-ad'), false, 'ad iframe must never be evaluated');
+    assert.equal(oopifWorldOpts[0]?.grantUniveralAccess, false, 'OOPiF isolated world must not grant universal access');
+
+    // 2b. Out-of-scope OOPiF (no placeholder in main text) is NOT appended and records no refs
+    includePlaceholderInSnap = false;
+    const scopedSnap = await daemon.handleView({ tabId, mode: 'snapshot' });
+    assert.doesNotMatch(scopedSnap.text, /Pay \$10/, 'out-of-scope OOPiF must not be appended without placeholder');
+    includePlaceholderInSnap = true;
+    await daemon.handleView({ tabId, mode: 'snapshot' });
+
+    // 3. Clicking e9 inside OOPiF dispatches click at parentOffset (100,200) + local (50,40) = (150,240) and reports iframe host!
+    ext.cdpLog = [];
+    const clickRes = await daemon.handleAct({ tabId, steps: [{ action: 'click', ref: 'e9' }], returnView: 'none' });
+    assert.match(clickRes.text, /\(in iframe checkout\.stripe\.com\)/);
+    const pressEvt = ext.cdpLog.find((c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mousePressed');
+    assert.ok(pressEvt);
+    assert.equal(pressEvt.params.x, 150);
+    assert.equal(pressEvt.params.y, 240);
+
+    // 3b. OOPiF ref routing for scroll & upload
+    const scrollRes = await daemon.handleAct({ tabId, steps: [{ action: 'scroll', ref: 'e9', direction: 'down' }], returnView: 'none' });
+    assert.equal(oopifScrollCalled, true);
+    assert.match(scrollRes.text, /\(in iframe checkout\.stripe\.com\)/);
+
+    const tmpUpload = path.join(os.tmpdir(), `t3b-oopif-upload-${Date.now()}.txt`);
+    fs.writeFileSync(tmpUpload, 'test');
+    try {
+      const upRes = await daemon.handleAct({ tabId, steps: [{ action: 'upload', ref: 'e8', files: [tmpUpload] }], returnView: 'none' });
+      assert.match(upRes.text, /\(in iframe checkout\.stripe\.com\)/);
+      assert.deepEqual(oopifUploadFiles, [path.resolve(tmpUpload)]);
+    } finally {
+      fs.unlinkSync(tmpUpload);
+    }
+
+    // 3c. Fallback order: while main page is still within its wait window, cross-origin iframe is NOT hijacked!
+    oopifEvalCalls = [];
+    mainHydrateCalls = 0;
+    ext.cdpLog = [];
+    const mainRes = await daemon.handleAct({
+      tabId,
+      steps: [{ action: 'click', text: 'Sign in', timeoutMs: 800 }],
+      returnView: 'none',
+    });
+    assert.doesNotMatch(mainRes.text, /in iframe/);
+    assert.equal(oopifEvalCalls.length, 0, 'OOPiF must not be queried while main page hydrates within wait budget');
+    const mainPress = ext.cdpLog.find((c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mousePressed');
+    assert.equal(mainPress.params.x, 11);
+
+    // 4. Auto-wait recovers cleanly from transient not_found -> disabled -> enabled!
+    transientCalls = 0;
+    const delayed = await daemon.handleAct({
+      tabId,
+      steps: [{ action: 'click', selector: '#delayed-btn', timeoutMs: 1500 }],
+      returnView: 'none',
+    });
+    assert.match(delayed.text, /click #delayed-btn/);
+    assert.equal(transientCalls, 3);
+
+    // 5. Stale ref AND missing target args fail FAST (< 250ms), never burn 2000ms timeout!
+    const t0 = Date.now();
+    await assert.rejects(
+      () => daemon.handleAct({ tabId, steps: [{ action: 'click', ref: 'e999', timeoutMs: 2000 }], returnView: 'none' }),
+      /stale/i,
+    );
+    assert.ok(Date.now() - t0 < 250, 'stale ref must fail immediately without waiting 2000ms');
+
+    const tMissing = Date.now();
+    await assert.rejects(
+      () => daemon.handleAct({ tabId, steps: [{ action: 'click', timeoutMs: 2000 }], returnView: 'none' }),
+      /Provide ref, selector/i,
+    );
+    assert.ok(Date.now() - tMissing < 250, 'missing target must fail immediately (invalid_target)');
+
+    // 6. Hung OOPiF respects action timeoutMs (no 8s-24s hang!)
+    hangIframeSession = true;
+    const tHang = Date.now();
+    await assert.rejects(
+      () => daemon.handleAct({ tabId, steps: [{ action: 'click', ref: 'e9', timeoutMs: 400 }], returnView: 'none' }),
+      /timed out/i,
+    );
+    const hangElapsed = Date.now() - tHang;
+    assert.ok(hangElapsed < 1100, `hung iframe must not blow timeoutMs (elapsed ${hangElapsed}ms)`);
+    hangIframeSession = false;
+
+    // 7. Target.detachedFromTarget arriving mid-call immediately rejects pending OOPiF call and clears its refs
+    detachNextOopifCall = true;
+    await assert.rejects(
+      () => daemon.handleAct({ tabId, steps: [{ action: 'click', ref: 'e9', timeoutMs: 1000 }], returnView: 'none' }),
+      /detached/i,
+    );
+
+    await daemon.handleTabs({ action: 'finish', task: 'Checkout' });
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});
+
+test('lifecycle build-hash auto-reload replaces stale/legacy daemons once and never loops when on-disk build-hash.txt changes', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 't3b-lifecycle-'));
+  const prevHome = process.env.T3BROWSE_HOME;
+  const prevPort = process.env.T3BROWSE_PORT;
+  const prevToken = process.env.T3BROWSE_TOKEN;
+
+  const testToken = 'c'.repeat(64);
+  const stubBin = path.join(tmpRoot, 'bin.mjs');
+  const hashFile = path.join(tmpRoot, 'build-hash.txt');
+  const spawnCountFile = path.join(tmpRoot, 'spawns.txt');
+  const fakeHashB = 'deadbeef1234';
+  fs.writeFileSync(hashFile, fakeHashB + '\n');
+
+  // Verify readDiskBuildHash & isDaemonCurrent directly
+  assert.equal(readDiskBuildHash(stubBin), fakeHashB);
+  assert.equal(isDaemonCurrent({ ok: true, version: '0.1.0', buildHash: undefined, pid: 1, port: 1, extensionConnected: false }, fakeHashB), false);
+  assert.equal(isDaemonCurrent({ ok: true, version: '0.1.0', buildHash: 'oldhash00000', pid: 1, port: 1, extensionConnected: false }, fakeHashB), false);
+  assert.equal(isDaemonCurrent({ ok: true, version: '0.1.0', buildHash: fakeHashB, pid: 1, port: 1, extensionConnected: false }, fakeHashB), true);
+
+  // Start a mock legacy daemon (no buildHash) on an ephemeral port
+  let legacyShutdowns = 0;
+  let legacyPort = 0;
+  const legacySrv = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: '0.1.0', pid: process.pid, port: legacyPort, extensionConnected: false }));
+      return;
+    }
+    if (req.url === '/shutdown') {
+      legacyShutdowns++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      legacySrv.closeAllConnections?.();
+      legacySrv.close();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => legacySrv.listen(0, '127.0.0.1', r));
+  legacyPort = legacySrv.address().port;
+
+  // Stub replacement daemon that records each spawn and reports fakeHashB (DIFFERENT from this test process's APP_BUILD_HASH!)
+  fs.writeFileSync(
+    stubBin,
+    `import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+const home = process.env.T3BROWSE_HOME;
+const port = Number(process.env.T3BROWSE_PORT);
+fs.appendFileSync(${JSON.stringify(spawnCountFile)}, 'spawn\\n');
+const srv = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, version: '0.1.0', buildHash: ${JSON.stringify(fakeHashB)}, pid: process.pid, port, extensionConnected: false }));
+    return;
+  }
+  if (req.url === '/shutdown') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+    srv.closeAllConnections?.();
+    srv.close(() => process.exit(0));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(port, '127.0.0.1', () => {
+  fs.writeFileSync(path.join(home, 'daemon.json'), JSON.stringify({ pid: process.pid, port, version: '0.1.0', buildHash: ${JSON.stringify(fakeHashB)}, startedAt: Date.now() }));
+});
+setTimeout(() => process.exit(0), 15000).unref();
+`,
+  );
+
+  process.env.T3BROWSE_HOME = tmpRoot;
+  process.env.T3BROWSE_PORT = String(legacyPort);
+  process.env.T3BROWSE_TOKEN = testToken;
+  fs.writeFileSync(
+    path.join(tmpRoot, 'daemon.json'),
+    JSON.stringify({ pid: process.pid, port: legacyPort, version: '0.1.0', startedAt: Date.now() }),
+  );
+
+  try {
+    // 1. First call replaces legacy daemon (no buildHash) with fresh daemon reporting fakeHashB
+    const h1 = await ensureDaemonRunning(stubBin);
+    assert.equal(legacyShutdowns, 1, 'legacy daemon must be stopped once');
+    assert.equal(h1.buildHash, fakeHashB);
+
+    // 2. Subsequent calls from this "stale" client (in-memory APP_BUILD_HASH !== fakeHashB) MUST NOT respawn!
+    const h2 = await ensureDaemonRunning(stubBin);
+    const h3 = await ensureDaemonRunning(stubBin);
+    assert.equal(h2.pid, h1.pid);
+    assert.equal(h3.pid, h1.pid);
+    const spawns = fs.readFileSync(spawnCountFile, 'utf8').trim().split('\n');
+    assert.equal(spawns.length, 1, 'stale client + freshly built daemon must NOT loop-restart');
+
+    // Cleanly shut down the stub daemon
+    await fetch(`http://127.0.0.1:${legacyPort}/shutdown`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${testToken}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    }).catch(() => undefined);
+  } finally {
+    if (prevHome === undefined) delete process.env.T3BROWSE_HOME;
+    else process.env.T3BROWSE_HOME = prevHome;
+    if (prevPort === undefined) delete process.env.T3BROWSE_PORT;
+    else process.env.T3BROWSE_PORT = prevPort;
+    if (prevToken === undefined) delete process.env.T3BROWSE_TOKEN;
+    else process.env.T3BROWSE_TOKEN = prevToken;
+    legacySrv.closeAllConnections?.();
+    legacySrv.close();
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

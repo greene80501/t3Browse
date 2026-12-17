@@ -791,6 +791,7 @@ async function main() {
       }
     }
     await daemon.stop();
+    fixtureServer.closeAllConnections?.();
     fixtureServer.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

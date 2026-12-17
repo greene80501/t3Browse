@@ -1,10 +1,13 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
+  APP_BUILD_HASH,
   APP_VERSION,
   ensureDataDir,
   FALLBACK_PORTS,
   getConfiguredPort,
+  getDataDir,
   getLogPath,
   getOrCreateToken,
   readDaemonState,
@@ -14,9 +17,82 @@ import type { ToolResult } from '../shared/protocol.js';
 export interface DaemonHealth {
   ok: boolean;
   version: string;
+  buildHash?: string;
   pid: number;
   port: number;
   extensionConnected: boolean;
+}
+
+const SPAWN_LOCK_STALE_MS = 15_000;
+
+/**
+ * Reads the current on-disk build hash emitted next to `dist/bin.mjs`.
+ * Long-running MCP servers compare running daemons against the on-disk hash (not their in-memory
+ * startup hash) so rebuilding never causes an infinite restart loop.
+ */
+export function readDiskBuildHash(binEntryPath: string): string {
+  try {
+    const hashFile = path.join(path.dirname(binEntryPath), 'build-hash.txt');
+    if (fs.existsSync(hashFile)) {
+      const val = fs.readFileSync(hashFile, 'utf8').trim();
+      if (val) return val;
+    }
+  } catch {
+    // fall back to in-memory hash
+  }
+  return APP_BUILD_HASH;
+}
+
+export function isDaemonCurrent(health: DaemonHealth, expectedHash: string): boolean {
+  if (health.version !== APP_VERSION) return false;
+  if (!health.buildHash) return false;
+  return health.buildHash === expectedHash;
+}
+
+async function withSpawnLock<T>(fn: () => Promise<T>, waitTimeoutMs = 10_000): Promise<T> {
+  ensureDataDir();
+  const lockPath = path.join(getDataDir(), 'daemon.lock');
+  const deadline = Date.now() + waitTimeoutMs;
+  let fd: number | null = null;
+
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeSync(fd, `${process.pid}\n${Date.now()}\n`);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > SPAWN_LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock was removed between open and stat; retry immediately
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for daemon startup lock (${lockPath})`);
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export async function checkDaemonHealth(port: number, timeoutMs = 1200): Promise<DaemonHealth | undefined> {
@@ -50,39 +126,50 @@ export async function findRunningDaemon(): Promise<DaemonHealth | undefined> {
 }
 
 export async function ensureDaemonRunning(binEntryPath: string): Promise<DaemonHealth> {
+  const expectedHash = readDiskBuildHash(binEntryPath);
   const existing = await findRunningDaemon();
-  if (existing) {
-    // Auto-upgrade running daemon if local code version changed
-    if (existing.version === APP_VERSION) {
-      return existing;
+  if (existing && isDaemonCurrent(existing, expectedHash)) {
+    return existing;
+  }
+
+  return await withSpawnLock(async () => {
+    const freshExpectedHash = readDiskBuildHash(binEntryPath);
+    const rechecked = await findRunningDaemon();
+    if (rechecked) {
+      if (isDaemonCurrent(rechecked, freshExpectedHash)) {
+        return rechecked;
+      }
+      await stopRunningDaemon(rechecked.port).catch(() => undefined);
     }
-    await stopRunningDaemon(existing.port).catch(() => undefined);
-  }
 
-  ensureDataDir();
-  getOrCreateToken();
+    ensureDataDir();
+    getOrCreateToken();
 
-  const logFd = fs.openSync(getLogPath(), 'a');
-  try {
-    const child = spawn(process.execPath, [binEntryPath, 'daemon'], {
-      detached: true,
-      stdio: ['ignore', logFd, logFd],
-      windowsHide: true,
-      env: process.env,
-    });
-    child.unref();
-  } finally {
-    fs.closeSync(logFd);
-  }
+    const logFd = fs.openSync(getLogPath(), 'a');
+    try {
+      const child = spawn(process.execPath, [binEntryPath, 'daemon'], {
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        windowsHide: true,
+        env: process.env,
+      });
+      child.unref();
+    } finally {
+      fs.closeSync(logFd);
+    }
 
-  const deadline = Date.now() + 6000;
-  while (Date.now() < deadline) {
-    const health = await findRunningDaemon();
-    if (health) return health;
-    await new Promise((r) => setTimeout(r, 120));
-  }
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      const health = await findRunningDaemon();
+      if (health && isDaemonCurrent(health, freshExpectedHash)) return health;
+      await new Promise((r) => setTimeout(r, 120));
+    }
 
-  throw new Error(`t3Browse daemon failed to start. Check logs at ${getLogPath()}`);
+    const fallback = await findRunningDaemon();
+    if (fallback) return fallback;
+
+    throw new Error(`t3Browse daemon failed to start. Check logs at ${getLogPath()}`);
+  });
 }
 
 export async function stopRunningDaemon(port?: number): Promise<boolean> {

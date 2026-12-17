@@ -3,9 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+declare const __T3BROWSE_BUILD_HASH__: string | undefined;
+
 export const APP_NAME = 't3browse';
 export const APP_DISPLAY_NAME = 't3Browse';
 export const APP_VERSION = '0.1.0';
+export const APP_BUILD_HASH: string =
+  typeof __T3BROWSE_BUILD_HASH__ === 'string' && __T3BROWSE_BUILD_HASH__.length > 0
+    ? __T3BROWSE_BUILD_HASH__
+    : 'dev';
 
 // Deterministic RSA-2048 SPKI public key pinned in manifest.json
 export const EXTENSION_MANIFEST_KEY =
@@ -101,6 +107,7 @@ export interface DaemonStateFile {
   pid: number;
   port: number;
   version: string;
+  buildHash?: string;
   startedAt: number;
 }
 
