@@ -1623,3 +1623,186 @@ test('Group 3 primitives: downloads tracking & waitForDownload, waitForResponse 
     await daemon.stop();
   }
 });
+
+test('Quiet Mode cross-origin iframes run snapshot, text, markdown, fill, select, click, and scroll with ZERO CDP calls while escalating canvas/contentEditable clicks', async () => {
+  const token = '1'.repeat(64);
+  const daemon = new T3BrowseDaemon({ token, writeStateFile: false, daemonIdleShutdownMs: 0 });
+  const port = await daemon.start(0);
+  const ext = new MockChromeExtension(port, token);
+
+  const cdpCalls = [];
+  const frameOps = [];
+  ext.connect = () =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`, {
+        headers: { Origin: `chrome-extension://${PINNED_EXTENSION_ID}` },
+      });
+      ext.ws = ws;
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            token,
+            extensionId: PINNED_EXTENSION_ID,
+            version: '0.1.0',
+            capabilities: { scriptingOps: true, scriptingFrames: true },
+          }),
+        );
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'hello_ack') {
+          resolve(msg);
+          return;
+        }
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', ts: msg.ts }));
+          return;
+        }
+        if (msg.type === 'request') {
+          const p = msg.params || {};
+          if (msg.method === 'tabs.open') {
+            const tabId = ext.nextTabId++;
+            const tab = {
+              tabId,
+              windowId: 1,
+              index: 1,
+              url: p.url,
+              title: 'Shop',
+              active: true,
+              pinned: false,
+              groupId: 901,
+              groupTitle: p.task,
+              ownership: 'owned',
+              task: p.task,
+              attached: false,
+            };
+            ext.tabs.set(tabId, tab);
+            ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: tab }));
+            return;
+          }
+          if (msg.method === 'scripting.listFrames') {
+            ws.send(
+              JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                ok: true,
+                result: [
+                  { frameId: 5, parentFrameId: 0, url: 'https://googleads.g.doubleclick.net/ads' },
+                  { frameId: 9, parentFrameId: 0, url: 'https://pay.stripe.com/embed' },
+                ],
+              }),
+            );
+            return;
+          }
+          if (msg.method === 'scripting.op') {
+            frameOps.push({ frameId: p.frameId ?? 0, op: p.op });
+            let result;
+            if (p.frameId === 9) {
+              if (p.op === 'snapshot') {
+                result = {
+                  url: 'https://pay.stripe.com/embed',
+                  title: 'Stripe',
+                  viewport: { width: 320, height: 180, scrollX: 0, scrollY: 0, scrollHeight: 180 },
+                  refStart: 2,
+                  refEnd: 4,
+                  refCount: 3,
+                  truncated: false,
+                  bodyLines: ['[e2] input "Card"', '[e3] select "Country"', '[e4] button "Pay"'],
+                  text: '# Stripe\n\n[e2] input "Card"',
+                };
+              } else if (p.op === 'text') {
+                result = { ok: true, text: '# Stripe\n\nSecure embedded payment widget' };
+              } else if (p.op === 'markdown') {
+                result = { ok: true, text: '# Stripe\n\n## Embedded Payment' };
+              } else if (p.op === 'fill') {
+                result = { ok: true, needsInsertText: false };
+              } else if (p.op === 'select') {
+                result = { ok: true, selectedText: 'Canada' };
+              } else if (p.op === 'domClick') {
+                result = { ok: true, x: 40, y: 20, tagName: 'BUTTON', name: 'Pay' };
+              } else if (p.op === 'scroll') {
+                result = { ok: true, mode: 'container', target: 'div.pay', dx: 0, dy: 120, scrollPos: 120, maxScroll: 300, pct: 40, atEdge: null };
+              } else {
+                result = { ok: true };
+              }
+            } else {
+              if (p.op === 'pageInfo') {
+                result = { readyState: 'complete', url: 'https://shop.example/', title: 'Shop', viewport: { w: 1200, h: 800, sx: 0, sy: 0 }, liveRefCount: 1, hasCrossOriginIframes: true };
+              } else if (p.op === 'snapshot') {
+                result = {
+                  url: 'https://shop.example/',
+                  title: 'Shop',
+                  viewport: { width: 1200, height: 800, scrollX: 0, scrollY: 0, scrollHeight: 800 },
+                  refStart: 1,
+                  refEnd: 1,
+                  refCount: 1,
+                  truncated: false,
+                  hasCrossOriginIframes: true,
+                  bodyLines: ['[e1] button "Help"', '<cross-origin-iframe "https://pay.stripe.com/embed">'],
+                  text: '# Shop — https://shop.example/\nviewport: 1200x800 | refs: 1\n\n[e1] button "Help"\n<cross-origin-iframe "https://pay.stripe.com/embed">',
+                };
+              } else if (p.op === 'text') {
+                result = { ok: true, url: 'https://shop.example/', text: '# Shop — https://shop.example/\n\nMain shop summary', hasMore: false };
+              } else if (p.op === 'markdown') {
+                result = { ok: true, url: 'https://shop.example/', text: '# Shop — https://shop.example/\n\n## Shop', hasMore: false };
+              } else if (p.op === 'domClick' && p.args?.selector === 'canvas#board') {
+                result = { ok: false, reason: 'needs_cdp_trusted', error: 'Canvas requires CDP' };
+              } else if (p.op === 'resolveTarget') {
+                result = { ok: true, x: 200, y: 150, width: 400, height: 300, tagName: 'CANVAS' };
+              } else {
+                result = { ok: true };
+              }
+            }
+            ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result }));
+            return;
+          }
+          if (msg.method === 'debugger.send') cdpCalls.push(p.method);
+          ext.handleRequest(msg);
+        }
+      });
+      ws.on('error', reject);
+    });
+
+  try {
+    await ext.connect();
+    const open = await daemon.handleTabs({ action: 'open', url: 'https://shop.example/', task: 'QuietFrame' });
+    const tabId = open.tabId;
+
+    // 1. Cross-origin iframe snapshot + text + markdown + actions all run with ZERO CDP calls!
+    const snap = await daemon.handleView({ tabId, mode: 'snapshot' });
+    assert.match(snap.text, /\[e4\] button "Pay"/);
+    assert.equal(frameOps.some((o) => o.frameId === 5), false, 'ad iframe must be skipped');
+
+    const txt = await daemon.handleView({ tabId, mode: 'text' });
+    assert.match(txt.text, /--- iframe: pay\.stripe\.com ---/);
+    assert.match(txt.text, /Secure embedded payment widget/);
+
+    const md = await daemon.handleView({ tabId, mode: 'markdown' });
+    assert.match(md.text, /--- iframe: pay\.stripe\.com ---/);
+    assert.match(md.text, /Embedded Payment/);
+
+    const actRes = await daemon.handleAct({
+      tabId,
+      steps: [
+        { action: 'fill', ref: 'e2', value: '4242' },
+        { action: 'select', ref: 'e3', value: 'Canada' },
+        { action: 'click', ref: 'e4' },
+        { action: 'scroll', ref: 'e4', direction: 'down' },
+      ],
+      returnView: 'none',
+    });
+    assert.match(actRes.text, /fill e2.*in iframe pay\.stripe\.com/);
+    assert.match(actRes.text, /select e3.*in iframe pay\.stripe\.com/);
+    assert.match(actRes.text, /click e4.*in iframe pay\.stripe\.com/);
+    assert.match(actRes.text, /scroll down.*in iframe pay\.stripe\.com/);
+    assert.equal(cdpCalls.length, 0, `Expected ZERO CDP calls for quiet cross-origin iframe flow, got: ${cdpCalls.join(', ')}`);
+
+    // 2. Canvas/contentEditable click automatically escalates to CDP without failing
+    await daemon.handleAct({ tabId, steps: [{ action: 'click', selector: 'canvas#board' }], returnView: 'none' });
+    assert.ok(cdpCalls.includes('Input.dispatchMouseEvent'), 'needs_cdp_trusted must escalate seamlessly to CDP');
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});

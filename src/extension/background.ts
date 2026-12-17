@@ -311,7 +311,10 @@ async function connect(): Promise<void> {
       version: manifest.version,
       userAgent: navigator.userAgent,
       capabilities: {
-        scriptingOps: Boolean(chrome.scripting?.executeScript),
+        scriptingOps: typeof chrome.scripting?.executeScript === 'function',
+        scriptingFrames:
+          typeof chrome.scripting?.executeScript === 'function' &&
+          typeof chrome.webNavigation?.getAllFrames === 'function',
       },
     });
   });
@@ -958,10 +961,28 @@ function touchTabLastUsed(tabId: number): void {
   }
 }
 
+async function listSubFrames(
+  tabId: number,
+): Promise<Array<{ frameId: number; parentFrameId: number; url: string }>> {
+  if (!chrome.webNavigation?.getAllFrames) return [];
+  const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => []);
+  if (!Array.isArray(frames)) return [];
+  const out: Array<{ frameId: number; parentFrameId: number; url: string }> = [];
+  for (const f of frames) {
+    if (!f || f.frameId === 0 || f.errorOccurred) continue;
+    const url = f.url || '';
+    if (!url || url === 'about:blank' || isRestrictedChromeUrl(url)) continue;
+    if (matchProtectedDomain(url, safety.protectedDomains)) continue;
+    out.push({ frameId: f.frameId, parentFrameId: f.parentFrameId, url });
+  }
+  return out;
+}
+
 async function runScriptingOp(
   tabId: number,
   op: string,
   args?: Record<string, unknown>,
+  frameId?: number,
 ): Promise<unknown> {
   if (!chrome.scripting?.executeScript) {
     throw new Error('chrome.scripting API unavailable');
@@ -973,11 +994,22 @@ async function runScriptingOp(
       `Cannot automate Chrome internal/restricted page (${tab.url}). Navigate to a normal http(s) URL first.`,
     );
   }
+  if (typeof frameId === 'number' && frameId > 0 && chrome.webNavigation?.getFrame) {
+    const fInfo = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => undefined);
+    if (!fInfo) throw new Error(`Iframe (frameId=${frameId}) no longer exists`);
+    if (isRestrictedChromeUrl(fInfo.url ?? '')) {
+      throw new Error(`Cannot automate restricted iframe (${fInfo.url}).`);
+    }
+    assertUrlNotProtected(fInfo.url);
+  }
   touchTabLastUsed(tabId);
+
+  const target: chrome.scripting.InjectionTarget =
+    typeof frameId === 'number' && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
 
   const invoke = async (): Promise<{ loaded: boolean; value?: unknown; error?: string }> => {
     const res = await chrome.scripting.executeScript({
-      target: { tabId },
+      target,
       world: 'ISOLATED',
       func: (opName: string, opArgs: Record<string, unknown> | undefined) => {
         const fn = (globalThis as unknown as { __t3bRunOp?: (o: string, a?: Record<string, unknown>) => unknown }).__t3bRunOp;
@@ -997,7 +1029,7 @@ async function runScriptingOp(
   let out = await invoke();
   if (!out.loaded) {
     await chrome.scripting.executeScript({
-      target: { tabId },
+      target,
       world: 'ISOLATED',
       files: ['content-ops.js'],
     });
@@ -1178,6 +1210,7 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
       req.method === 'tabs.reload' ||
       req.method === 'tabs.captureVisible' ||
       req.method === 'scripting.op' ||
+      req.method === 'scripting.listFrames' ||
       req.method === 'debugger.attach' ||
       req.method === 'debugger.send' ||
       req.method === 'window.resize'
@@ -1290,7 +1323,11 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
           Number(params.tabId),
           String(params.op ?? ''),
           (params.args as Record<string, unknown> | undefined) ?? undefined,
+          typeof params.frameId === 'number' ? params.frameId : undefined,
         );
+        break;
+      case 'scripting.listFrames':
+        result = await listSubFrames(Number(params.tabId));
         break;
       case 'downloads.list':
         result = await listDownloads(params);

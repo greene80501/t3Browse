@@ -91,6 +91,7 @@ export type ExtMethod =
   | 'tabs.reload'
   | 'tabs.captureVisible'
   | 'scripting.op'
+  | 'scripting.listFrames'
   | 'downloads.list'
   | 'debugger.attach'
   | 'debugger.detach'
@@ -143,6 +144,7 @@ export interface ExtToDaemonHello {
   userAgent?: string;
   capabilities?: {
     scriptingOps?: boolean;
+    scriptingFrames?: boolean;
   };
 }
 

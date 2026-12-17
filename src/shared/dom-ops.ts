@@ -1083,6 +1083,9 @@ export function runDomClick(cfg: any = {}): Record<string, unknown> {
   if (/\b(?:alert|confirm|prompt)\s*\(/.test(inlineOnclick)) {
     return { ok: false, reason: 'needs_cdp_dialog', error: 'Element invokes a synchronous JS dialog (routing via CDP)' };
   }
+  if (el.tagName === 'CANVAS' || el.isContentEditable) {
+    return { ok: false, reason: 'needs_cdp_trusted', error: 'Canvas/contentEditable click requires native CDP input' };
+  }
   try {
     el.focus?.({ preventScroll: true });
   } catch {

@@ -38,6 +38,7 @@ export interface ExtensionBridge {
   call<T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
   isConnected(): boolean;
   hasScriptingOps?(): boolean;
+  hasScriptingFrames?(): boolean;
 }
 
 export interface ConsoleEntry {
@@ -109,6 +110,7 @@ interface TabRuntime {
   oopifPending: Map<number, PendingOopifCall>;
   oopifMsgSeq: number;
   refFrames: Map<string, string>;
+  refScriptFrames: Map<string, { frameId: number; url: string }>;
   consoleEntries: ConsoleEntry[];
   networkEntries: Map<string, NetworkEntry>;
   networkOrder: string[];
@@ -482,6 +484,7 @@ export class BrowserEngine {
         oopifPending: new Map(),
         oopifMsgSeq: 0,
         refFrames: new Map(),
+        refScriptFrames: new Map(),
         consoleEntries: [],
         networkEntries: new Map(),
         networkOrder: [],
@@ -528,6 +531,7 @@ export class BrowserEngine {
       rt.preArmedDialog = undefined;
       rt.oopifSessions.clear();
       rt.refFrames.clear();
+      rt.refScriptFrames.clear();
       this.rejectOopifPending(rt, 'Tab debugger detached');
     }
   }
@@ -593,6 +597,7 @@ export class BrowserEngine {
       if (!frame?.parentId) {
         rt.isolatedWorldId = undefined;
         rt.refFrames.clear();
+        rt.refScriptFrames.clear();
       }
       return;
     }
@@ -1128,6 +1133,37 @@ export class BrowserEngine {
     return results;
   }
 
+  private async getSubstantiveQuietFrames(
+    tabId: number,
+    mainUrl: string,
+    maxFrames = MAX_OOPIF_FRAMES,
+  ): Promise<Array<{ frameId: number; url: string }>> {
+    if (!this.bridge.hasScriptingFrames?.()) return [];
+    const raw = await this.bridge
+      .call<Array<{ frameId: number; parentFrameId: number; url: string }>>('scripting.listFrames', { tabId }, 2500)
+      .catch(() => []);
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    let mainOrigin = '';
+    try {
+      mainOrigin = new URL(mainUrl).origin;
+    } catch {
+      mainOrigin = '';
+    }
+    const out: Array<{ frameId: number; url: string }> = [];
+    for (const f of raw) {
+      if (out.length >= maxFrames) break;
+      if (isNoiseIframeUrl(f.url)) continue;
+      // Same-origin iframes are already traversed inline via el.contentDocument in the main frame
+      try {
+        if (mainOrigin && new URL(f.url).origin === mainOrigin) continue;
+      } catch {
+        continue;
+      }
+      out.push({ frameId: f.frameId, url: f.url });
+    }
+    return out;
+  }
+
   private async mergeOopifSnapshots(
     tabId: number,
     mainSnap: SnapshotPayload,
@@ -1135,11 +1171,35 @@ export class BrowserEngine {
   ): Promise<SnapshotPayload> {
     const rt = this.getRuntime(tabId);
     rt.refFrames.clear();
+    rt.refScriptFrames.clear();
     if (opts.selector || opts.section) {
       return mainSnap;
     }
 
-    // Lazily enable OOPiF auto-attach ONLY when the page actually has a visible cross-origin iframe!
+    // Quiet Mode fast path: inspect cross-origin iframes via chrome.scripting (ZERO debugging bar!)
+    if (this.useQuietScripting(tabId) && this.bridge.hasScriptingFrames?.()) {
+      if (!mainSnap.hasCrossOriginIframes && !opts.find) {
+        return mainSnap;
+      }
+      const quietFrames = await this.getSubstantiveQuietFrames(tabId, mainSnap.url, MAX_OOPIF_FRAMES);
+      if (quietFrames.length === 0) return mainSnap;
+      return await this.mergeFrameSnapshotsCommon(
+        mainSnap,
+        opts,
+        quietFrames,
+        async (frame, snapOpts) =>
+          await this.bridge.call<SnapshotPayload>(
+            'scripting.op',
+            { tabId, frameId: frame.frameId, op: 'snapshot', args: snapOpts },
+            DEFAULT_OOPIF_TIMEOUT_MS,
+          ),
+        (ref, frame) => {
+          rt.refScriptFrames.set(ref, { frameId: frame.frameId, url: frame.url });
+        },
+      );
+    }
+
+    // Legacy / CDP path: lazily enable OOPiF auto-attach ONLY when the page actually has a visible cross-origin iframe
     if (mainSnap.hasCrossOriginIframes && !rt.oopifEnabled) {
       await this.ensureOopifAutoAttach(tabId);
       if (rt.oopifSessions.size === 0) {
@@ -1153,18 +1213,39 @@ export class BrowserEngine {
     const candidates = await this.getSubstantiveOopifs(tabId, MAX_OOPIF_FRAMES, DEFAULT_OOPIF_TIMEOUT_MS);
     if (candidates.length === 0) return mainSnap;
 
+    return await this.mergeFrameSnapshotsCommon(
+      mainSnap,
+      opts,
+      candidates.map((c) => ({ session: c.session, url: c.session.url })),
+      async (entry, snapOpts) =>
+        await this.evalInOopif<SnapshotPayload>(tabId, entry.session, buildSnapshotExpression(snapOpts), {
+          timeoutMs: DEFAULT_OOPIF_TIMEOUT_MS,
+        }),
+      (ref, entry) => {
+        rt.refFrames.set(ref, entry.session.sessionId);
+      },
+    );
+  }
+
+  private async mergeFrameSnapshotsCommon<T extends { url: string }>(
+    mainSnap: SnapshotPayload,
+    opts: SnapshotOptions,
+    candidates: T[],
+    evalFrameSnap: (candidate: T, snapOpts: SnapshotOptions) => Promise<SnapshotPayload | null>,
+    recordRef: (ref: string, candidate: T) => void,
+  ): Promise<SnapshotPayload> {
     let runningRefEnd = mainSnap.refEnd ?? mainSnap.refCount;
     let combinedText = mainSnap.text;
     const maxTotal = Math.max(500, opts.maxChars ?? 10000);
     let remainingBudget = Math.max(0, maxTotal - combinedText.length);
     let addedOopifMatches = false;
 
-    const findPlaceholderLine = (lines: string[], sessionUrl: string, allowAny: boolean): { index: number; indent: string; length: number } | null => {
+    const findPlaceholderLine = (lines: string[], frameUrl: string, allowAny: boolean): { index: number; indent: string; length: number } | null => {
       let hostToken = '';
       try {
-        hostToken = new URL(sessionUrl).host;
+        hostToken = new URL(frameUrl).host;
       } catch {
-        hostToken = compactDisplayUrl(sessionUrl, 24);
+        hostToken = compactDisplayUrl(frameUrl, 24);
       }
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
@@ -1185,10 +1266,10 @@ export class BrowserEngine {
       return null;
     };
 
-    for (const { session } of candidates) {
-      const label = compactDisplayUrl(session.url, 64);
+    for (const candidate of candidates) {
+      const label = compactDisplayUrl(candidate.url, 64);
       const lines = combinedText.split('\n');
-      const placeholder = findPlaceholderLine(lines, session.url, candidates.length === 1);
+      const placeholder = findPlaceholderLine(lines, candidate.url, candidates.length === 1);
 
       // In normal snapshot/diff mode, skip frames whose placeholder was excluded by scope:"auto"/<main> or truncation
       if (!placeholder && !opts.find) continue;
@@ -1200,18 +1281,13 @@ export class BrowserEngine {
 
       const frameBudget = Math.min(MAX_OOPIF_CHARS, availableForBody);
       try {
-        const sub = await this.evalInOopif<SnapshotPayload>(
-          tabId,
-          session,
-          buildSnapshotExpression({
-            find: opts.find,
-            scope: 'full',
-            interactiveOnly: opts.interactiveOnly,
-            maxChars: frameBudget,
-            startRefSeq: runningRefEnd,
-          }),
-          { timeoutMs: DEFAULT_OOPIF_TIMEOUT_MS },
-        );
+        const sub = await evalFrameSnap(candidate, {
+          find: opts.find,
+          scope: 'full',
+          interactiveOnly: opts.interactiveOnly,
+          maxChars: frameBudget,
+          startRefSeq: runningRefEnd,
+        });
         if (!sub || !sub.bodyLines || sub.bodyLines.length === 0) continue;
 
         const baseIndent = placeholder?.indent ?? '';
@@ -1232,7 +1308,7 @@ export class BrowserEngine {
           const refMatch = kl.match(/\[(e\d+)\]/);
           if (refMatch) {
             const ref = refMatch[1]!;
-            rt.refFrames.set(ref, session.sessionId);
+            recordRef(ref, candidate);
             const n = Number(ref.slice(1));
             if (Number.isFinite(n) && n > runningRefEnd) runningRefEnd = n;
           }
@@ -1476,6 +1552,7 @@ export class BrowserEngine {
         const res = await this.runDomOp<{
           ok: boolean;
           error?: string;
+          url?: string;
           text?: string;
           totalChars?: number;
           offset?: number;
@@ -1484,8 +1561,45 @@ export class BrowserEngine {
           scanTruncated?: boolean;
         }>(tabId, 'text', textOpts, () => buildExtractTextExpression(textOpts));
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract page text');
+        let finalText = res.text ?? '';
+        if (
+          this.useQuietScripting(tabId) &&
+          this.bridge.hasScriptingFrames?.() &&
+          !input.selector &&
+          !input.section &&
+          !input.offset &&
+          !res.hasMore
+        ) {
+          const maxChars = Math.max(200, Math.min(input.maxChars ?? 12000, 100000));
+          const remBudget = maxChars - finalText.length;
+          if (remBudget > 350) {
+            const pInfo = await this.bridge
+              .call<{ hasCrossOriginIframes?: boolean; url?: string }>('scripting.op', { tabId, op: 'pageInfo' })
+              .catch(() => null);
+            if (pInfo?.hasCrossOriginIframes) {
+              const frames = await this.getSubstantiveQuietFrames(tabId, pInfo.url || res.url || '', 2);
+              let left = remBudget;
+              for (const f of frames) {
+                if (left < 300) break;
+                const sub = await this.bridge
+                  .call<{ ok?: boolean; text?: string }>(
+                    'scripting.op',
+                    { tabId, frameId: f.frameId, op: 'text', args: { find: textOpts.find, maxChars: Math.min(2000, left - 60) } },
+                    DEFAULT_OOPIF_TIMEOUT_MS,
+                  )
+                  .catch(() => null);
+                const body = sub?.ok && sub.text ? sub.text.replace(/^# [^\n]+\n\n/, '').trim() : '';
+                if (body && !body.startsWith('(no text matching')) {
+                  const block = `\n\n--- iframe: ${shortIframeHost(f.url)} ---\n${body}`;
+                  finalText += block;
+                  left -= block.length;
+                }
+              }
+            }
+          }
+        }
         return {
-          text: res.text ?? '',
+          text: finalText,
           tabId,
           data: {
             totalChars: res.totalChars,
@@ -1507,6 +1621,7 @@ export class BrowserEngine {
         const res = await this.runDomOp<{
           ok: boolean;
           error?: string;
+          url?: string;
           text?: string;
           totalChars?: number;
           offset?: number;
@@ -1515,8 +1630,45 @@ export class BrowserEngine {
           scanTruncated?: boolean;
         }>(tabId, 'markdown', mdOpts, () => buildExtractMarkdownExpression(mdOpts));
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract markdown');
+        let finalText = res.text ?? '';
+        if (
+          this.useQuietScripting(tabId) &&
+          this.bridge.hasScriptingFrames?.() &&
+          !input.selector &&
+          !input.section &&
+          !input.offset &&
+          !res.hasMore
+        ) {
+          const maxChars = Math.max(200, Math.min(input.maxChars ?? 12000, 100000));
+          const remBudget = maxChars - finalText.length;
+          if (remBudget > 350) {
+            const pInfo = await this.bridge
+              .call<{ hasCrossOriginIframes?: boolean; url?: string }>('scripting.op', { tabId, op: 'pageInfo' })
+              .catch(() => null);
+            if (pInfo?.hasCrossOriginIframes) {
+              const frames = await this.getSubstantiveQuietFrames(tabId, pInfo.url || res.url || '', 2);
+              let left = remBudget;
+              for (const f of frames) {
+                if (left < 300) break;
+                const sub = await this.bridge
+                  .call<{ ok?: boolean; text?: string }>(
+                    'scripting.op',
+                    { tabId, frameId: f.frameId, op: 'markdown', args: { maxChars: Math.min(2000, left - 60) } },
+                    DEFAULT_OOPIF_TIMEOUT_MS,
+                  )
+                  .catch(() => null);
+                const body = sub?.ok && sub.text ? sub.text.replace(/^# [^\n]+\n\n/, '').trim() : '';
+                if (body) {
+                  const block = `\n\n--- iframe: ${shortIframeHost(f.url)} ---\n${body}`;
+                  finalText += block;
+                  left -= block.length;
+                }
+              }
+            }
+          }
+        }
         return {
-          text: res.text ?? '',
+          text: finalText,
           tabId,
           data: {
             totalChars: res.totalChars,
@@ -2258,13 +2410,15 @@ export class BrowserEngine {
       const allowOccluded = firstOccludedAt !== undefined && now >= Math.min(deadline, firstOccludedAt + 350);
       type DomClickRes = {
         ok: boolean;
-        reason?: ResolveFailureReason | 'needs_cdp_dialog';
+        reason?: ResolveFailureReason | 'needs_cdp_dialog' | 'needs_cdp_trusted';
         error?: string;
         x?: number;
         y?: number;
         occludedBy?: string;
       };
 
+      const directScriptFrame = step.ref ? rt.refScriptFrames.get(step.ref) : undefined;
+      let iframeHost = directScriptFrame ? shortIframeHost(directScriptFrame.url) : undefined;
       let timedOutForDialog = false;
       const clickArgs = {
         ref: step.ref,
@@ -2280,8 +2434,12 @@ export class BrowserEngine {
         checkOcclusion: true,
         allowOccluded,
       };
-      const res = await this.bridge
-        .call<DomClickRes>('scripting.op', { tabId, op: 'domClick', args: clickArgs }, 2000)
+      let res = await this.bridge
+        .call<DomClickRes>(
+          'scripting.op',
+          { tabId, ...(directScriptFrame ? { frameId: directScriptFrame.frameId } : {}), op: 'domClick', args: clickArgs },
+          2000,
+        )
         .catch((err) => {
           if (err instanceof Error && /timed out/i.test(err.message)) {
             timedOutForDialog = true;
@@ -2289,6 +2447,37 @@ export class BrowserEngine {
           }
           throw err;
         });
+
+      // Quiet Mode cross-origin iframe fallback (ZERO debugging bar!) once main frame has yielded
+      if (
+        !timedOutForDialog &&
+        res &&
+        !res.ok &&
+        res.reason === 'not_found' &&
+        !step.ref &&
+        !directScriptFrame &&
+        !oopifChecked &&
+        now >= oopifPassAt &&
+        this.bridge.hasScriptingFrames?.()
+      ) {
+        oopifChecked = true;
+        const pInfo = await this.bridge
+          .call<{ hasCrossOriginIframes?: boolean; url?: string }>('scripting.op', { tabId, op: 'pageInfo' })
+          .catch(() => null);
+        if (pInfo?.hasCrossOriginIframes) {
+          const frames = await this.getSubstantiveQuietFrames(tabId, pInfo.url || '', MAX_OOPIF_FRAMES);
+          for (const f of frames) {
+            const sub = await this.bridge
+              .call<DomClickRes>('scripting.op', { tabId, frameId: f.frameId, op: 'domClick', args: clickArgs }, 2000)
+              .catch(() => null);
+            if (sub?.ok || (sub && sub.reason !== 'not_found')) {
+              res = sub;
+              iframeHost = shortIframeHost(f.url);
+              break;
+            }
+          }
+        }
+      }
 
       if (timedOutForDialog) {
         // A synchronous alert()/confirm()/prompt() blocked the JS main thread during click!
@@ -2302,12 +2491,13 @@ export class BrowserEngine {
       }
 
       if (res?.ok) {
+        const iframeNote = iframeHost ? ` (in iframe ${iframeHost})` : '';
         const warn = res.occludedBy ? ` (note: overlapped by ${res.occludedBy})` : '';
         const targetDesc = step.ref ?? step.selector ?? step.label ?? step.text ?? `(${res.x},${res.y})`;
-        return { ok: true, text: `${step.action} ${targetDesc}${warn}` };
+        return { ok: true, text: `${step.action} ${targetDesc}${iframeNote}${warn}` };
       }
 
-      if (res?.reason === 'needs_cdp_dialog') {
+      if (res?.reason === 'needs_cdp_dialog' || res?.reason === 'needs_cdp_trusted') {
         return { ok: false, fallbackToCdp: true };
       }
 
@@ -2476,6 +2666,7 @@ export class BrowserEngine {
         }
         rt.isolatedWorldId = undefined;
         rt.refFrames.clear();
+        rt.refScriptFrames.clear();
         if (quiet && !rt.cdpAttached && step.waitUntil !== 'networkidle' && !expectDialog) {
           await this.bridge.call('tabs.navigate', {
             tabId,
@@ -2541,6 +2732,7 @@ export class BrowserEngine {
       case 'reload': {
         rt.isolatedWorldId = undefined;
         rt.refFrames.clear();
+        rt.refScriptFrames.clear();
         if (quiet && !rt.cdpAttached && step.waitUntil !== 'networkidle' && !expectDialog) {
           await this.bridge.call('tabs.reload', { tabId, timeoutMs: step.timeoutMs ?? 15_000 });
           await this.waitForLoadState(tabId, step.waitUntil ?? 'domcontentloaded', step.timeoutMs ?? 15_000);
@@ -2584,18 +2776,21 @@ export class BrowserEngine {
           const deadline = Date.now() + timeoutMs;
           let attempt = 0;
           let fellBackToOopif = false;
+          const sf = step.ref ? rt.refScriptFrames.get(step.ref) : undefined;
           while (true) {
             const hres = await this.bridge.call<{ ok?: boolean; reason?: ResolveFailureReason; x?: number; y?: number; error?: string }>(
               'scripting.op',
               {
                 tabId,
+                ...(sf ? { frameId: sf.frameId } : {}),
                 op: 'domHover',
                 args: { ref: step.ref, selector: step.selector, label: step.label, text: step.text, role: step.role },
               },
             );
             if (hres?.ok) {
+              const iframeNote = sf ? ` (in iframe ${shortIframeHost(sf.url)})` : '';
               const targetDesc = step.ref ?? step.selector ?? step.label ?? step.text ?? `(${hres.x},${hres.y})`;
-              return `hover ${targetDesc}`;
+              return `hover ${targetDesc}${iframeNote}`;
             }
             if (hres?.reason === 'not_found' && !step.ref && Date.now() >= deadline) {
               await this.ensureOopifsIfPageHasIframes(tabId);
@@ -2659,7 +2854,15 @@ export class BrowserEngine {
             timeoutMs === 0
               ? DEFAULT_OOPIF_TIMEOUT_MS
               : Math.max(200, Math.min(DEFAULT_OOPIF_TIMEOUT_MS, deadline - now));
-          if (step.ref && rt.refFrames.has(step.ref)) {
+          if (step.ref && rt.refScriptFrames.has(step.ref)) {
+            const sf = rt.refScriptFrames.get(step.ref)!;
+            iframeHost = shortIframeHost(sf.url);
+            res = await this.bridge.call<FillRes>(
+              'scripting.op',
+              { tabId, frameId: sf.frameId, op: 'fill', args: fillArgs },
+              remMs,
+            );
+          } else if (step.ref && rt.refFrames.has(step.ref)) {
             const session = rt.oopifSessions.get(rt.refFrames.get(step.ref)!);
             if (!session) throw new Error(`Ref ${step.ref} belonged to a detached cross-origin iframe. Take a fresh snapshot.`);
             iframeHost = shortIframeHost(session.url);
@@ -2668,19 +2871,38 @@ export class BrowserEngine {
             res = await this.runDomOp<FillRes>(tabId, 'fill', fillArgs, () => fillExpr);
             if (res && !res.ok && res.reason === 'not_found' && !step.ref && !oopifChecked && now >= oopifPassAt) {
               oopifChecked = true;
-              const opDeadline = Date.now() + remMs;
-              await this.ensureOopifsIfPageHasIframes(tabId);
-              if (rt.oopifSessions.size > 0 && Date.now() < opDeadline) {
-                const oopifs = await this.getSubstantiveOopifs(tabId, MAX_OOPIF_FRAMES, Math.max(200, opDeadline - Date.now()));
-                for (const { session } of oopifs) {
-                  if (Date.now() >= opDeadline) break;
-                  const sub = await this.evalInOopif<FillRes>(tabId, session, fillExpr, {
-                    timeoutMs: Math.max(200, opDeadline - Date.now()),
-                  }).catch(() => null);
-                  if (sub?.ok || (sub && sub.reason !== 'not_found')) {
-                    res = sub;
-                    iframeHost = shortIframeHost(session.url);
-                    break;
+              if (quiet && this.bridge.hasScriptingFrames?.()) {
+                const pInfo = await this.bridge
+                  .call<{ hasCrossOriginIframes?: boolean; url?: string }>('scripting.op', { tabId, op: 'pageInfo' })
+                  .catch(() => null);
+                if (pInfo?.hasCrossOriginIframes) {
+                  const frames = await this.getSubstantiveQuietFrames(tabId, pInfo.url || '', MAX_OOPIF_FRAMES);
+                  for (const f of frames) {
+                    const sub = await this.bridge
+                      .call<FillRes>('scripting.op', { tabId, frameId: f.frameId, op: 'fill', args: fillArgs }, remMs)
+                      .catch(() => null);
+                    if (sub?.ok || (sub && sub.reason !== 'not_found')) {
+                      res = sub;
+                      iframeHost = shortIframeHost(f.url);
+                      break;
+                    }
+                  }
+                }
+              } else {
+                const opDeadline = Date.now() + remMs;
+                await this.ensureOopifsIfPageHasIframes(tabId);
+                if (rt.oopifSessions.size > 0 && Date.now() < opDeadline) {
+                  const oopifs = await this.getSubstantiveOopifs(tabId, MAX_OOPIF_FRAMES, Math.max(200, opDeadline - Date.now()));
+                  for (const { session } of oopifs) {
+                    if (Date.now() >= opDeadline) break;
+                    const sub = await this.evalInOopif<FillRes>(tabId, session, fillExpr, {
+                      timeoutMs: Math.max(200, opDeadline - Date.now()),
+                    }).catch(() => null);
+                    if (sub?.ok || (sub && sub.reason !== 'not_found')) {
+                      res = sub;
+                      iframeHost = shortIframeHost(session.url);
+                      break;
+                    }
                   }
                 }
               }
@@ -2821,7 +3043,15 @@ export class BrowserEngine {
             timeoutMs === 0
               ? DEFAULT_OOPIF_TIMEOUT_MS
               : Math.max(200, Math.min(DEFAULT_OOPIF_TIMEOUT_MS, deadline - now));
-          if (step.ref && rt.refFrames.has(step.ref)) {
+          if (step.ref && rt.refScriptFrames.has(step.ref)) {
+            const sf = rt.refScriptFrames.get(step.ref)!;
+            iframeHost = shortIframeHost(sf.url);
+            res = await this.bridge.call<SelectRes>(
+              'scripting.op',
+              { tabId, frameId: sf.frameId, op: 'select', args: selectArgs },
+              remMs,
+            );
+          } else if (step.ref && rt.refFrames.has(step.ref)) {
             const session = rt.oopifSessions.get(rt.refFrames.get(step.ref)!);
             if (!session) throw new Error(`Ref ${step.ref} belonged to a detached cross-origin iframe. Take a fresh snapshot.`);
             iframeHost = shortIframeHost(session.url);
@@ -2830,19 +3060,38 @@ export class BrowserEngine {
             res = await this.runDomOp<SelectRes>(tabId, 'select', selectArgs, () => selectExpr);
             if (res && !res.ok && res.reason === 'not_found' && !step.ref && !oopifChecked && now >= oopifPassAt) {
               oopifChecked = true;
-              const opDeadline = Date.now() + remMs;
-              await this.ensureOopifsIfPageHasIframes(tabId);
-              if (rt.oopifSessions.size > 0 && Date.now() < opDeadline) {
-                const oopifs = await this.getSubstantiveOopifs(tabId, MAX_OOPIF_FRAMES, Math.max(200, opDeadline - Date.now()));
-                for (const { session } of oopifs) {
-                  if (Date.now() >= opDeadline) break;
-                  const sub = await this.evalInOopif<SelectRes>(tabId, session, selectExpr, {
-                    timeoutMs: Math.max(200, opDeadline - Date.now()),
-                  }).catch(() => null);
-                  if (sub?.ok || (sub && sub.reason !== 'not_found')) {
-                    res = sub;
-                    iframeHost = shortIframeHost(session.url);
-                    break;
+              if (quiet && this.bridge.hasScriptingFrames?.()) {
+                const pInfo = await this.bridge
+                  .call<{ hasCrossOriginIframes?: boolean; url?: string }>('scripting.op', { tabId, op: 'pageInfo' })
+                  .catch(() => null);
+                if (pInfo?.hasCrossOriginIframes) {
+                  const frames = await this.getSubstantiveQuietFrames(tabId, pInfo.url || '', MAX_OOPIF_FRAMES);
+                  for (const f of frames) {
+                    const sub = await this.bridge
+                      .call<SelectRes>('scripting.op', { tabId, frameId: f.frameId, op: 'select', args: selectArgs }, remMs)
+                      .catch(() => null);
+                    if (sub?.ok || (sub && sub.reason !== 'not_found')) {
+                      res = sub;
+                      iframeHost = shortIframeHost(f.url);
+                      break;
+                    }
+                  }
+                }
+              } else {
+                const opDeadline = Date.now() + remMs;
+                await this.ensureOopifsIfPageHasIframes(tabId);
+                if (rt.oopifSessions.size > 0 && Date.now() < opDeadline) {
+                  const oopifs = await this.getSubstantiveOopifs(tabId, MAX_OOPIF_FRAMES, Math.max(200, opDeadline - Date.now()));
+                  for (const { session } of oopifs) {
+                    if (Date.now() >= opDeadline) break;
+                    const sub = await this.evalInOopif<SelectRes>(tabId, session, selectExpr, {
+                      timeoutMs: Math.max(200, opDeadline - Date.now()),
+                    }).catch(() => null);
+                    if (sub?.ok || (sub && sub.reason !== 'not_found')) {
+                      res = sub;
+                      iframeHost = shortIframeHost(session.url);
+                      break;
+                    }
                   }
                 }
               }
@@ -2870,14 +3119,17 @@ export class BrowserEngine {
           let attempt = 0;
           let lastErr = `Failed to ${step.action} element`;
           let fellBackToOopif = false;
+          const sf = step.ref ? rt.refScriptFrames.get(step.ref) : undefined;
           while (true) {
             const cres = await this.bridge.call<{ ok?: boolean; reason?: ResolveFailureReason; error?: string }>('scripting.op', {
               tabId,
+              ...(sf ? { frameId: sf.frameId } : {}),
               op: 'check',
               args: { ref: step.ref, selector: step.selector, label: step.label, text: step.text, role: step.role, checked: wantChecked },
             });
             if (cres?.ok) {
-              return `${step.action} ${step.ref ?? step.selector ?? step.label ?? step.text}`;
+              const iframeNote = sf ? ` (in iframe ${shortIframeHost(sf.url)})` : '';
+              return `${step.action} ${step.ref ?? step.selector ?? step.label ?? step.text}${iframeNote}`;
             }
             lastErr = cres?.error ?? lastErr;
             if (cres?.reason === 'not_found' && !step.ref && Date.now() >= deadline) {
@@ -3050,7 +3302,15 @@ export class BrowserEngine {
         let iframeHost: string | undefined;
 
         while (true) {
-          if (step.ref && rt.refFrames.has(step.ref)) {
+          if (step.ref && rt.refScriptFrames.has(step.ref)) {
+            const sf = rt.refScriptFrames.get(step.ref)!;
+            iframeHost = shortIframeHost(sf.url);
+            res = await this.bridge.call<ScrollResultInfo>(
+              'scripting.op',
+              { tabId, frameId: sf.frameId, op: 'scroll', args: scrollArgs },
+              DEFAULT_OOPIF_TIMEOUT_MS,
+            );
+          } else if (step.ref && rt.refFrames.has(step.ref)) {
             const session = rt.oopifSessions.get(rt.refFrames.get(step.ref)!);
             if (!session) throw new Error(`Ref ${step.ref} belonged to a detached cross-origin iframe. Take a fresh snapshot.`);
             const remMs = Math.max(200, Math.min(DEFAULT_OOPIF_TIMEOUT_MS, deadline - Date.now() || DEFAULT_OOPIF_TIMEOUT_MS));

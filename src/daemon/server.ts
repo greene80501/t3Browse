@@ -82,7 +82,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
   private wss: WebSocketServer | null = null;
   private extSocket: WebSocket | null = null;
   private extReady = false;
-  private extInfo: { extensionId?: string; version?: string; userAgent?: string; capabilities?: { scriptingOps?: boolean } } = {};
+  private extInfo: {
+    extensionId?: string;
+    version?: string;
+    userAgent?: string;
+    capabilities?: { scriptingOps?: boolean; scriptingFrames?: boolean };
+  } = {};
   private extWaiters: Array<{ resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
 
   private readonly pendingCalls = new Map<string, PendingExtCall>();
@@ -114,6 +119,10 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
   public hasScriptingOps(): boolean {
     return Boolean(this.isConnected() && this.extInfo.capabilities?.scriptingOps);
+  }
+
+  public hasScriptingFrames(): boolean {
+    return Boolean(this.isConnected() && this.extInfo.capabilities?.scriptingFrames);
   }
 
   public async start(requestedPort?: number): Promise<number> {
