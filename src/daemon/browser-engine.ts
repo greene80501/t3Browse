@@ -2185,8 +2185,9 @@ export class BrowserEngine {
       return { text: summaryHeader, tabId };
     }
 
-    // Small settle delay after actions so SPAs/navigations flush DOM updates
-    await sleep(120);
+    // Smart settle: 0ms for scroll/hover/wait, 16-18ms (1 frame) for SPA flushes,
+    // and automatic domcontentloaded wait if a click/press triggered a full navigation.
+    await this.settleAfterAct(tabId, steps);
 
     if (returnView === 'screenshot') {
       const shot = await this.view(tabId, { mode: 'screenshot' });
@@ -2202,6 +2203,40 @@ export class BrowserEngine {
     const effectiveMode = returnView === 'diff' && !rt.lastSnapshot ? 'snapshot' : returnView;
     const snap = await this.view(tabId, { mode: effectiveMode });
     return { text: `${summaryHeader}\n\n${snap.text}`, tabId, data: snap.data };
+  }
+
+  private async settleAfterAct(tabId: number, steps: ActStep[]): Promise<void> {
+    const onlyPassive = steps.every(
+      (s) => s.action === 'scroll' || s.action === 'hover' || s.action === 'wait',
+    );
+    if (onlyPassive) return;
+
+    const hadNavAction = steps.some(
+      (s) => s.action === 'goto' || s.action === 'back' || s.action === 'forward' || s.action === 'reload',
+    );
+    if (hadNavAction) {
+      await sleep(25);
+      return;
+    }
+
+    await sleep(18);
+
+    const mayTriggerNav = steps.some(
+      (s) => s.action === 'click' || s.action === 'dblclick' || s.action === 'press',
+    );
+    if (!mayTriggerNav) return;
+
+    try {
+      const ready = this.useQuietScripting(tabId)
+        ? (await this.bridge.call<{ readyState?: string }>('scripting.op', { tabId, op: 'pageInfo' }, 500))?.readyState
+        : await this.evalInTab<string>(tabId, 'document.readyState');
+      if (ready === 'loading') {
+        await this.waitForLoadState(tabId, 'domcontentloaded', 1500, false).catch(() => undefined);
+      }
+    } catch {
+      // Transient navigation/context swap in progress — briefly wait for new document
+      await this.waitForLoadState(tabId, 'domcontentloaded', 1500, false).catch(() => undefined);
+    }
   }
 
   private async resolvePointOnce(
