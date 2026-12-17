@@ -24,6 +24,7 @@
     "bench:tokens": "node bench/token-bench.mjs",
     "bench:reliability": "node bench/reliability.mjs",
     "bench:processing": "node bench/processing.mjs",
+    "bench:quiet": "node bench/quiet-and-primitives.mjs",
     "setup": "node scripts/build.mjs && node dist/bin.mjs setup",
     "status": "node dist/bin.mjs status",
     "daemon": "node dist/bin.mjs daemon"
