@@ -22,6 +22,7 @@ import type {
   ActToolInput,
   ChromeTabInfo,
   DaemonToExtMessage,
+  DownloadInfo,
   ExtensionStatus,
   ExtToDaemonMessage,
   ManageToolInput,
@@ -336,6 +337,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
         c.ownedTabIds.delete(tabId);
         c.borrowedTabIds.delete(tabId);
         if (c.currentTabId === tabId) c.currentTabId = undefined;
+      }
+      return;
+    }
+    if (event === 'download.created' || event === 'download.changed') {
+      if (typeof payload.id === 'number') {
+        this.engine.onDownloadEvent(payload as unknown as DownloadInfo);
       }
       return;
     }
@@ -763,6 +770,9 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
   public async handleView(input: ViewToolInput): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
+    if (input.mode === 'downloads') {
+      return await this.engine.viewDownloads({ filter: input.filter, limit: input.limit });
+    }
     const tabId = this.resolveTabForClient(input.tabId, client);
     return await this.engine.view(tabId, input);
   }

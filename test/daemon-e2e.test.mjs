@@ -1436,3 +1436,190 @@ test('daemon reports live activity messages over WS and surfaces safety status &
     await daemon.stop();
   }
 });
+
+test('Group 3 primitives: downloads tracking & waitForDownload, waitForResponse with temporary Network.enable cleanup, and redacted storage/cookies inspector', async () => {
+  const token = 'f'.repeat(64);
+  const daemon = new T3BrowseDaemon({ token, writeStateFile: false, daemonIdleShutdownMs: 0 });
+  const port = await daemon.start(0);
+  const ext = new MockChromeExtension(port, token);
+
+  let networkEnabledCalls = 0;
+  let networkDisabledCalls = 0;
+  let deletedCookies = [];
+  const origHandleReq = ext.handleRequest.bind(ext);
+  const origHandleCdp = ext.handleCdp.bind(ext);
+
+  ext.handleRequest = (req) => {
+    if (req.method === 'downloads.list') {
+      ext.ws.send(
+        JSON.stringify({
+          type: 'response',
+          id: req.id,
+          ok: true,
+          result: [
+            {
+              id: 7,
+              url: 'https://example.com/files/report.csv',
+              filename: 'C:\\Users\\test\\Downloads\\report.csv',
+              mime: 'text/csv',
+              state: 'complete',
+              totalBytes: 4096,
+              startTime: '2026-12-17T01:00:00Z',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    origHandleReq(req);
+  };
+
+  ext.handleCdp = (tabId, method, params) => {
+    if (method === 'Network.enable') networkEnabledCalls++;
+    if (method === 'Network.disable') {
+      networkDisabledCalls++;
+      return {};
+    }
+    if (method === 'Network.getResponseBody') {
+      return { body: JSON.stringify({ saved: true, api_key: 'secret-key-val', count: 3 }), base64Encoded: false };
+    }
+    if (method === 'Network.getCookies') {
+      return {
+        cookies: [
+          { name: '__Secure-session', value: 'super-secret-cookie', domain: 'example.com', path: '/', httpOnly: true, secure: true, sameSite: 'Lax' },
+          { name: 'ui_theme', value: 'dark', domain: 'example.com', path: '/', httpOnly: false, secure: true },
+        ],
+      };
+    }
+    if (method === 'Network.deleteCookies') {
+      deletedCookies.push(params);
+      return {};
+    }
+    if (method === 'Runtime.evaluate' && String(params.expression || '').includes('window.localStorage')) {
+      if (String(params.expression || '').includes('"storageOp":"clear"')) {
+        return { result: { value: { ok: true, origin: 'https://example.com', clearedLocal: 2, clearedSession: 1 } } };
+      }
+      return {
+        result: {
+          value: {
+            ok: true,
+            origin: 'https://example.com',
+            localStorage: [
+              { key: 'theme', value: 'dark', length: 4 },
+              { key: 'auth_token', value: 'raw-auth-token-999', length: 18 },
+            ],
+            sessionStorage: [{ key: 'draft', value: 'hello', length: 5 }],
+          },
+        },
+      };
+    }
+    return origHandleCdp(tabId, method, params);
+  };
+
+  try {
+    await ext.connect();
+
+    // 1. view mode:"downloads" works globally even before selecting a tab
+    const dlList = await daemon.handleView({ mode: 'downloads', clientId: 'g3' });
+    assert.match(dlList.text, /#7 \[complete\] report\.csv \(4\.0 KB, text\/csv\)/);
+
+    const open = await daemon.handleTabs({ action: 'open', url: 'https://example.com/app', task: 'G3', clientId: 'g3' });
+    const tabId = open.tabId;
+
+    // 2. waitForDownload resolves when download.changed transitions to complete
+    setTimeout(() => {
+      ext.emitEvent('download.created', {
+        id: 8,
+        url: 'https://example.com/export.pdf',
+        filename: 'C:\\Users\\test\\Downloads\\export.pdf',
+        state: 'in_progress',
+        totalBytes: 20480,
+      });
+      setTimeout(() => {
+        ext.emitEvent('download.changed', {
+          id: 8,
+          url: 'https://example.com/export.pdf',
+          filename: 'C:\\Users\\test\\Downloads\\export.pdf',
+          mime: 'application/pdf',
+          state: 'complete',
+          totalBytes: 20480,
+        });
+      }, 30);
+    }, 25);
+
+    const dlWait = await daemon.handleAct({
+      tabId,
+      steps: [{ action: 'wait', download: '.pdf', timeoutMs: 2000 }],
+      returnView: 'none',
+      clientId: 'g3',
+    });
+    assert.match(dlWait.text, /download complete #8: export\.pdf \(20\.0 KB\)/);
+
+    // 3. waitForResponse temporarily enables Network, matches response + redacts body, then disables Network cleanly!
+    setTimeout(() => {
+      ext.emitEvent('cdp', {
+        tabId,
+        method: 'Network.requestWillBeSent',
+        params: {
+          requestId: 'req-save-1',
+          type: 'Fetch',
+          request: { method: 'POST', url: 'https://example.com/api/save', headers: {} },
+        },
+      });
+      ext.emitEvent('cdp', {
+        tabId,
+        method: 'Network.responseReceived',
+        params: {
+          requestId: 'req-save-1',
+          response: { status: 201, statusText: 'Created', mimeType: 'application/json', headers: {} },
+        },
+      });
+      ext.emitEvent('cdp', {
+        tabId,
+        method: 'Network.loadingFinished',
+        params: { requestId: 'req-save-1' },
+      });
+    }, 35);
+
+    const respWait = await daemon.handleAct({
+      tabId,
+      steps: [{ action: 'wait', responseUrl: '/api/save', status: 201, method: 'POST', includeBody: true, timeoutMs: 2000 }],
+      returnView: 'none',
+      clientId: 'g3',
+    });
+    assert.match(respWait.text, /wait response POST 201/);
+    assert.match(respWait.text, /"saved":true/);
+    assert.match(respWait.text, /\[REDACTED\]/);
+    assert.doesNotMatch(respWait.text, /secret-key-val/);
+    assert.equal(networkEnabledCalls, 1, 'waitForResponse must auto-enable Network.enable');
+    assert.equal(networkDisabledCalls, 1, 'waitForResponse must clean up temporary Network.disable so 5s auto-detach works');
+    assert.equal(daemon.engine.hasPersistentCdpHold(tabId), false);
+
+    // 4. Site storage & cookies inspector redacts sensitive keys & cookies while preserving safe values, and supports clear
+    const storeRead = await daemon.handleManage({ action: 'storage', tabId, storageType: 'all', clientId: 'g3' });
+    assert.match(storeRead.text, /theme = dark/);
+    assert.match(storeRead.text, /auth_token = \[REDACTED\]/);
+    assert.doesNotMatch(storeRead.text, /raw-auth-token-999/);
+    assert.match(storeRead.text, /__Secure-session = \[REDACTED\] \(len=19\) \[HttpOnly,Secure,SameSite=Lax\]/);
+    assert.doesNotMatch(storeRead.text, /super-secret-cookie/);
+    assert.match(storeRead.text, /ui_theme = dark/);
+
+    const storeClear = await daemon.handleManage({ action: 'storage', tabId, storageOp: 'clear', storageType: 'cookies', key: 'ui_theme', clientId: 'g3' });
+    assert.match(storeClear.text, /cleared 1 cookie/);
+    assert.equal(deletedCookies.length, 1);
+    assert.equal(deletedCookies[0].name, 'ui_theme');
+
+    // 5. run() sandbox exposes page.downloads() and page.storage()
+    const runRes = await daemon.handleRun({
+      tabId,
+      code: `return { dl: await page.downloads(), st: await page.storage({ type: 'localStorage' }) };`,
+      clientId: 'g3',
+    });
+    assert.match(runRes.text, /report\.csv/);
+    assert.match(runRes.text, /theme = dark/);
+    assert.doesNotMatch(runRes.text, /raw-auth-token-999/);
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});

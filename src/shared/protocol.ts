@@ -62,6 +62,20 @@ export interface ExtensionStatus {
 
 // ── Extension <-> Daemon WebSocket Wire Protocol ───────────────────────────
 
+export interface DownloadInfo {
+  id: number;
+  url: string;
+  finalUrl?: string;
+  filename: string;
+  mime?: string;
+  state: 'in_progress' | 'complete' | 'interrupted' | string;
+  bytesReceived?: number;
+  totalBytes?: number;
+  startTime?: string;
+  endTime?: string;
+  error?: string;
+}
+
 export type ExtMethod =
   | 'tabs.list'
   | 'tabs.open'
@@ -77,6 +91,7 @@ export type ExtMethod =
   | 'tabs.reload'
   | 'tabs.captureVisible'
   | 'scripting.op'
+  | 'downloads.list'
   | 'debugger.attach'
   | 'debugger.detach'
   | 'debugger.send'
@@ -142,7 +157,15 @@ export interface ExtToDaemonResponse {
 
 export interface ExtToDaemonEvent {
   type: 'event';
-  event: 'cdp' | 'tab.removed' | 'tab.updated' | 'tab.detached' | 'group.removed' | 'tab.adopted';
+  event:
+    | 'cdp'
+    | 'tab.removed'
+    | 'tab.updated'
+    | 'tab.detached'
+    | 'group.removed'
+    | 'tab.adopted'
+    | 'download.created'
+    | 'download.changed';
   payload: Record<string, unknown>;
 }
 
@@ -191,6 +214,7 @@ export interface ViewToolInput {
     | 'screenshot'
     | 'console'
     | 'network'
+    | 'downloads'
     | 'pdf';
   selector?: string;
   section?: string;
@@ -270,6 +294,11 @@ export interface ActStep {
   waitUntil?: 'domcontentloaded' | 'load' | 'networkidle';
   modifiers?: Array<'Alt' | 'Control' | 'Meta' | 'Shift'>;
   trusted?: boolean;
+  responseUrl?: string;
+  status?: number;
+  method?: string;
+  includeBody?: boolean;
+  download?: boolean | string;
 }
 
 export interface ActToolInput extends Partial<ActStep> {
@@ -287,7 +316,7 @@ export interface RunToolInput {
 }
 
 export interface ManageToolInput {
-  action: 'resize' | 'emulate' | 'reset_emulation' | 'capture_start' | 'capture_stop' | 'status';
+  action: 'resize' | 'emulate' | 'reset_emulation' | 'capture_start' | 'capture_stop' | 'storage' | 'status';
   tabId?: number;
   width?: number;
   height?: number;
@@ -302,6 +331,10 @@ export interface ManageToolInput {
   windowResize?: boolean;
   console?: boolean;
   network?: boolean;
+  storageOp?: 'read' | 'clear';
+  storageType?: 'all' | 'localStorage' | 'sessionStorage' | 'cookies';
+  filter?: string;
+  key?: string;
   clientId?: string;
 }
 

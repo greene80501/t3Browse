@@ -2300,6 +2300,69 @@ export function runRemoveAnnotateOverlay(): boolean {
   return true;
 }
 
+export function runStorageOp(cfg: any = {}): Record<string, unknown> {
+  const op = cfg.storageOp === 'clear' ? 'clear' : 'read';
+  const type = cfg.storageType ?? 'all';
+  const filter = cfg.filter ? String(cfg.filter).toLowerCase() : null;
+  const keyTarget = cfg.key ? String(cfg.key) : null;
+
+  const readStore = (store: Storage | undefined) => {
+    const entries: Array<{ key: string; value: string; length: number }> = [];
+    if (!store) return entries;
+    try {
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        if (k === null) continue;
+        if (keyTarget && k !== keyTarget) continue;
+        if (filter && !k.toLowerCase().includes(filter)) continue;
+        const v = store.getItem(k) ?? '';
+        entries.push({ key: k, value: v.slice(0, 500), length: v.length });
+        if (entries.length >= 100) break;
+      }
+    } catch {
+      // Storage may be blocked in sandboxed frames
+    }
+    return entries;
+  };
+
+  const clearStore = (store: Storage | undefined): number => {
+    if (!store) return 0;
+    try {
+      if (keyTarget) {
+        if (store.getItem(keyTarget) !== null) {
+          store.removeItem(keyTarget);
+          return 1;
+        }
+        return 0;
+      }
+      if (filter) {
+        const toRemove: string[] = [];
+        for (let i = 0; i < store.length; i++) {
+          const k = store.key(i);
+          if (k && k.toLowerCase().includes(filter)) toRemove.push(k);
+        }
+        for (const k of toRemove) store.removeItem(k);
+        return toRemove.length;
+      }
+      const n = store.length;
+      store.clear();
+      return n;
+    } catch {
+      return 0;
+    }
+  };
+
+  const out: Record<string, unknown> = { ok: true, origin: location.origin };
+  if (op === 'clear') {
+    if (type === 'all' || type === 'localStorage') out.clearedLocal = clearStore(window.localStorage);
+    if (type === 'all' || type === 'sessionStorage') out.clearedSession = clearStore(window.sessionStorage);
+    return out;
+  }
+  if (type === 'all' || type === 'localStorage') out.localStorage = readStore(window.localStorage);
+  if (type === 'all' || type === 'sessionStorage') out.sessionStorage = readStore(window.sessionStorage);
+  return out;
+}
+
 export function dispatchDomOp(op: string, cfg?: Record<string, unknown>): unknown {
   switch (op) {
     case 'pageInfo':
@@ -2350,6 +2413,8 @@ export function dispatchDomOp(op: string, cfg?: Record<string, unknown>): unknow
       return runMarkUploadTarget(cfg);
     case 'unmarkUploadTarget':
       return runUnmarkUploadTarget(cfg);
+    case 'storage':
+      return runStorageOp(cfg);
     default:
       throw new Error(`Unknown DOM op: ${op}`);
   }

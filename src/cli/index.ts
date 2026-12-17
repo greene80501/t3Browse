@@ -89,10 +89,10 @@ Tab commands:
   t3browse tabs finish [--task "<name>"]
 
 Page commands:
-  t3browse view [--tab <id>] [--mode snapshot|diff|outline|text|markdown|html|tables|links|find|extract|screenshot|console|network|pdf] [--section <s>] [--selector <s>] [--find <q>] [--offset N] [--annotate] [--schema '<json>'] [--raw-html] [--save <path>]
-  t3browse act <action> [target] [value] [--tab <id>] [--label <lbl>] [--role <r>] [--steps '<json>'] [--return diff|snapshot|text|none]
+  t3browse view [--tab <id>] [--mode snapshot|diff|outline|text|markdown|html|tables|links|find|extract|screenshot|console|network|downloads|pdf] [--section <s>] [--selector <s>] [--find <q>] [--offset N] [--annotate] [--schema '<json>'] [--raw-html] [--save <path>]
+  t3browse act <action> [target] [value] [--tab <id>] [--label <lbl>] [--role <r>] [--response-url <u|p>] [--download] [--steps '<json>'] [--return diff|snapshot|text|none]
   t3browse run "<code>" [--tab <id>]
-  t3browse manage <resize|emulate|reset_emulation|capture_start|capture_stop|status> [--tab <id>] [--width N] [--height N]
+  t3browse manage <resize|emulate|reset_emulation|capture_start|capture_stop|storage|status> [--tab <id>] [--width N] [--height N] [--type all|localStorage|sessionStorage|cookies] [--op read|clear]
 `);
 }
 
@@ -462,6 +462,13 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       if (boolFlag(flags.submit) !== undefined) payload.submit = boolFlag(flags.submit);
       if (boolFlag(flags.mainWorld) !== undefined) payload.mainWorld = boolFlag(flags.mainWorld);
       if (numFlag(flags.ms) !== undefined) payload.ms = numFlag(flags.ms);
+      if (strFlag(flags['response-url']) ?? strFlag(flags.responseUrl)) {
+        payload.responseUrl = strFlag(flags['response-url']) ?? strFlag(flags.responseUrl);
+      }
+      if (numFlag(flags.status) !== undefined) payload.status = numFlag(flags.status);
+      if (strFlag(flags.method)) payload.method = strFlag(flags.method);
+      if (boolFlag(flags['include-body']) ?? boolFlag(flags.includeBody)) payload.includeBody = true;
+      if (flags.download !== undefined) payload.download = flags.download;
     }
 
     const res = await callDaemonTool(binEntryPath, 'act', payload);
@@ -499,6 +506,10 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       colorScheme: strFlag(flags.colorScheme) ?? strFlag(flags['color-scheme']),
       userAgent: strFlag(flags.userAgent) ?? strFlag(flags['user-agent']),
       windowResize: boolFlag(flags.windowResize) ?? boolFlag(flags['window-resize']),
+      storageOp: strFlag(flags.op) ?? strFlag(flags.storageOp),
+      storageType: strFlag(flags.type) ?? strFlag(flags.storageType),
+      filter: strFlag(flags.filter),
+      key: strFlag(flags.key),
     });
     console.log(res.text);
     return;

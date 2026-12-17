@@ -92,6 +92,11 @@ const actStepSchema = z.object({
   waitUntil: z.enum(['domcontentloaded', 'load', 'networkidle']).optional(),
   modifiers: z.array(z.enum(['Alt', 'Control', 'Meta', 'Shift'])).optional(),
   trusted: z.boolean().optional(),
+  responseUrl: z.string().optional(),
+  status: z.number().int().optional(),
+  method: z.string().optional(),
+  includeBody: z.boolean().optional(),
+  download: z.union([z.boolean(), z.string()]).optional(),
 });
 
 export async function startMcpServer(
@@ -156,17 +161,17 @@ export async function startMcpServer(
     server.tool(
       'view',
       toolsMode === 'granular'
-        ? 'Interactive `snapshot`/`diff`, `screenshot` (annotate:true for [eN] tags), `console`, `network` (JSON digest), or `pdf`.'
-        : 'Read/inspect: outline (s1,s2…), text/markdown/html (paginated via offset), tables, links, find, extract (schema:{field:"css[@attr]"}), snapshot, diff, screenshot (annotate:true), console, network (JSON digest), pdf.',
+        ? 'Interactive `snapshot`/`diff`, `screenshot` (annotate:true for [eN] tags), `console`, `network` (JSON digest), `downloads`, or `pdf`.'
+        : 'Read/inspect: outline (s1,s2…), text/markdown/html (paginated via offset), tables, links, find, extract (schema:{field:"css[@attr]"}), snapshot, diff, screenshot (annotate:true), console, network (JSON digest), downloads, pdf.',
       {
         tabId: z.number().int().optional(),
         mode:
           toolsMode === 'granular'
-            ? z.enum(['snapshot', 'diff', 'screenshot', 'console', 'network', 'pdf']).optional()
+            ? z.enum(['snapshot', 'diff', 'screenshot', 'console', 'network', 'downloads', 'pdf']).optional()
             : z
                 .enum([
                   'snapshot', 'diff', 'outline', 'text', 'markdown', 'html',
-                  'tables', 'links', 'find', 'extract', 'screenshot', 'console', 'network', 'pdf',
+                  'tables', 'links', 'find', 'extract', 'screenshot', 'console', 'network', 'downloads', 'pdf',
                 ])
                 .optional(),
         section: z.string().optional(),
@@ -215,9 +220,9 @@ export async function startMcpServer(
     // 5. manage
     server.tool(
       'manage',
-      'Resize/emulate (mobile,dark,UA,geo,tz), toggle console/network capture, or `status`.',
+      'Resize/emulate (mobile,dark,UA,geo,tz), toggle console/network capture, inspect/clear redacted `storage` (localStorage/sessionStorage/cookies), or `status`.',
       {
-        action: z.enum(['resize', 'emulate', 'reset_emulation', 'capture_start', 'capture_stop', 'status']),
+        action: z.enum(['resize', 'emulate', 'reset_emulation', 'capture_start', 'capture_stop', 'storage', 'status']),
         tabId: z.number().int().optional(),
         width: z.number().int().optional(),
         height: z.number().int().optional(),
@@ -232,6 +237,10 @@ export async function startMcpServer(
         windowResize: z.boolean().optional(),
         console: z.boolean().optional(),
         network: z.boolean().optional(),
+        storageOp: z.enum(['read', 'clear']).optional(),
+        storageType: z.enum(['all', 'localStorage', 'sessionStorage', 'cookies']).optional(),
+        filter: z.string().optional(),
+        key: z.string().optional(),
       },
       async (args) => {
         const res = await callDaemonTool(binEntryPath, 'manage', { ...args, clientId });

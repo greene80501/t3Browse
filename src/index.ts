@@ -1,5 +1,5 @@
 export { T3BrowseDaemon } from './daemon/server.js';
-export { BrowserEngine, formatNetworkBodyDigest } from './daemon/browser-engine.js';
+export { BrowserEngine, formatNetworkBodyDigest, redactStorageValue } from './daemon/browser-engine.js';
 export {
   ensureDaemonRunning,
   isDaemonCurrent,

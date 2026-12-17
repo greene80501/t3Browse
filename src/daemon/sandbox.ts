@@ -113,8 +113,43 @@ export async function executeRunScript(
     uncheck: (target: TargetArg) => doStep({ action: 'uncheck', ...normalizeTarget(target) }),
     scroll: (opts: { direction?: ActStep['direction']; deltaY?: number; deltaX?: number; target?: TargetArg } = { direction: 'down' }) =>
       doStep({ action: 'scroll', direction: opts.direction, deltaY: opts.deltaY, deltaX: opts.deltaX, ...(opts.target ? normalizeTarget(opts.target) : {}) }),
-    wait: (opts: number | { ms?: number; selector?: string; text?: string; url?: string; timeoutMs?: number }) =>
-      doStep(typeof opts === 'number' ? { action: 'wait', ms: opts } : { action: 'wait', ...opts }),
+    wait: (
+      opts:
+        | number
+        | {
+            ms?: number;
+            selector?: string;
+            text?: string;
+            url?: string;
+            responseUrl?: string;
+            status?: number;
+            method?: string;
+            includeBody?: boolean;
+            download?: boolean | string;
+            timeoutMs?: number;
+          },
+    ) => doStep(typeof opts === 'number' ? { action: 'wait', ms: opts } : { action: 'wait', ...opts }),
+    waitForResponse: (
+      urlOrOpts: string | { url: string; status?: number; method?: string; includeBody?: boolean; timeoutMs?: number },
+    ) =>
+      doStep(
+        typeof urlOrOpts === 'string'
+          ? { action: 'wait', responseUrl: urlOrOpts }
+          : {
+              action: 'wait',
+              responseUrl: urlOrOpts.url,
+              status: urlOrOpts.status,
+              method: urlOrOpts.method,
+              includeBody: urlOrOpts.includeBody,
+              timeoutMs: urlOrOpts.timeoutMs,
+            },
+      ),
+    waitForDownload: (opts?: string | { filter?: string; timeoutMs?: number }) =>
+      doStep(
+        typeof opts === 'string'
+          ? { action: 'wait', download: opts }
+          : { action: 'wait', download: opts?.filter ?? true, timeoutMs: opts?.timeoutMs },
+      ),
     upload: (target: TargetArg, files: string[]) =>
       doStep({ action: 'upload', ...normalizeTarget(target), files }),
     dialog: (accept = true, promptText?: string) => doStep({ action: 'dialog', accept, promptText }),
@@ -167,6 +202,23 @@ export async function executeRunScript(
       (await ctx.engine.view(requireTab(), { ...opts, mode: 'console' })).text,
     network: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
       (await ctx.engine.view(requireTab(), { ...opts, mode: 'network' })).text,
+    downloads: async (opts?: { filter?: string; limit?: number }) =>
+      (await ctx.engine.viewDownloads(opts)).text,
+    storage: async (opts?: {
+      op?: 'read' | 'clear';
+      type?: 'all' | 'localStorage' | 'sessionStorage' | 'cookies';
+      filter?: string;
+      key?: string;
+    }) =>
+      (
+        await ctx.engine.manageTab(requireTab(), {
+          action: 'storage',
+          storageOp: opts?.op,
+          storageType: opts?.type,
+          filter: opts?.filter,
+          key: opts?.key,
+        })
+      ).text,
     resize: async (width: number, height: number, opts?: { mobile?: boolean; windowResize?: boolean }) =>
       (await ctx.engine.manageTab(requireTab(), { action: 'resize', width, height, ...opts })).text,
     emulate: async (opts: Omit<ManageToolInput, 'action' | 'tabId'>) =>

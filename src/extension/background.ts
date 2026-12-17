@@ -3,6 +3,7 @@ import type {
   ChromeTabInfo,
   DaemonToExtMessage,
   DaemonToExtRequest,
+  DownloadInfo,
   ExtToDaemonMessage,
   LastActionInfo,
   TabOwnership,
@@ -1126,6 +1127,31 @@ async function runNavigationAndWait(
   });
 }
 
+function toDownloadInfo(d: chrome.downloads.DownloadItem): DownloadInfo {
+  return {
+    id: d.id,
+    url: d.url ?? '',
+    finalUrl: d.finalUrl || undefined,
+    filename: d.filename ?? '',
+    mime: d.mime || undefined,
+    state: d.state ?? 'in_progress',
+    bytesReceived: typeof d.bytesReceived === 'number' ? d.bytesReceived : undefined,
+    totalBytes: typeof d.totalBytes === 'number' && d.totalBytes >= 0 ? d.totalBytes : undefined,
+    startTime: d.startTime || undefined,
+    endTime: d.endTime || undefined,
+    error: d.error || undefined,
+  };
+}
+
+async function listDownloads(params: Record<string, unknown>): Promise<DownloadInfo[]> {
+  if (!chrome.downloads?.search) return [];
+  const limit = Math.max(1, Math.min(Number(params.limit ?? 20), 100));
+  const items = await chrome.downloads.search({ orderBy: ['-startTime'], limit });
+  return items
+    .filter((d) => !matchProtectedDomain(d.finalUrl || d.url || '', safety.protectedDomains))
+    .map(toDownloadInfo);
+}
+
 // ── RPC Dispatcher ────────────────────────────────────────────────────────
 
 async function handleRequest(req: DaemonToExtRequest): Promise<void> {
@@ -1266,6 +1292,9 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
           (params.args as Record<string, unknown> | undefined) ?? undefined,
         );
         break;
+      case 'downloads.list':
+        result = await listDownloads(params);
+        break;
       case 'debugger.attach':
         await ensureAttached(Number(params.tabId));
         result = { tabId: Number(params.tabId), attached: true };
@@ -1382,6 +1411,34 @@ chrome.tabGroups.onRemoved.addListener((group) => {
     sendWire({ type: 'event', event: 'group.removed', payload: { groupId: group.id } });
   })();
 });
+
+if (chrome.downloads?.onCreated && chrome.downloads?.onChanged) {
+  chrome.downloads.onCreated.addListener((item) => {
+    void (async () => {
+      await loadState();
+      if (matchProtectedDomain(item.finalUrl || item.url || '', safety.protectedDomains)) return;
+      sendWire({
+        type: 'event',
+        event: 'download.created',
+        payload: toDownloadInfo(item) as unknown as Record<string, unknown>,
+      });
+    })();
+  });
+
+  chrome.downloads.onChanged.addListener((delta) => {
+    void (async () => {
+      await loadState();
+      const [item] = await chrome.downloads.search({ id: delta.id }).catch(() => []);
+      if (!item) return;
+      if (matchProtectedDomain(item.finalUrl || item.url || '', safety.protectedDomains)) return;
+      sendWire({
+        type: 'event',
+        event: 'download.changed',
+        payload: toDownloadInfo(item) as unknown as Record<string, unknown>,
+      });
+    })();
+  });
+}
 
 // Adopt popups spawned by agent-owned tabs into the SAME task tab group (never user/borrowed tabs!)
 chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {

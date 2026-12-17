@@ -10,6 +10,7 @@ import {
   EXTENSION_MANIFEST_KEY,
   formatNetworkBodyDigest,
   PINNED_EXTENSION_ID,
+  redactStorageValue,
 } from '../dist/lib.mjs';
 
 test('deterministic Chrome extension ID matches pinned constant', () => {
@@ -429,4 +430,23 @@ test('buildExtractTextExpression pagination is lossless, scans >120K for find, a
   assert.equal(tail.hasMore, false);
   assert.equal(tail.nextOffset, null);
   assert.match(tail.text, /scan capped at 400000 chars/);
+});
+
+test('redactStorageValue masks sensitive storage/cookie keys and embedded JSON/JWT secrets while preserving safe fields', () => {
+  assert.match(redactStorageValue('__Secure-next-auth.session-token', 'raw-session-12345'), /^\[REDACTED\] \(len=17\)$/);
+  assert.match(redactStorageValue('JSESSIONID', 'ABCDEF123456'), /^\[REDACTED\]/);
+  assert.match(redactStorageValue('access_token', 'tok_abc'), /^\[REDACTED\]/);
+  assert.equal(redactStorageValue('theme', 'dark'), 'dark');
+  assert.equal(redactStorageValue('prompt_tokens', '128'), '128');
+
+  // Embedded JSON blob under an innocent key preserves safe fields while masking nested secrets
+  const jsonBlob = JSON.stringify({ theme: 'dark', auth: { refreshToken: 'secret-ref-999' } });
+  const redactedJson = redactStorageValue('app_store', jsonBlob);
+  assert.match(redactedJson, /"theme":"dark"/);
+  assert.match(redactedJson, /"\[REDACTED\]"/);
+  assert.doesNotMatch(redactedJson, /secret-ref-999/);
+
+  // Bare JWT under an innocent key name is masked
+  const bareJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+  assert.match(redactStorageValue('misc_val', bareJwt), /^\[REDACTED\]/);
 });

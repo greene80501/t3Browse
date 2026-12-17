@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   ActStep,
   ChromeTabInfo,
+  DownloadInfo,
   ManageToolInput,
   ToolResult,
   ViewToolInput,
@@ -49,6 +50,7 @@ export interface ConsoleEntry {
 export interface NetworkEntry {
   requestId: string;
   ts: number;
+  finishedAt?: number;
   method: string;
   url: string;
   resourceType?: string;
@@ -113,6 +115,7 @@ interface TabRuntime {
   pendingDialog?: PendingDialog;
   preArmedDialog?: PreArmedDialogHandler;
   dialogListeners: Array<(d: PendingDialog) => void>;
+  responseListeners: Array<(entry: NetworkEntry, finished: boolean) => void>;
   interceptedDragData?: Record<string, unknown>;
   emulated: boolean;
 }
@@ -122,6 +125,8 @@ const SENSITIVE_JSON_KEY_RE =
   /(?:token|secret|password|passwd|pwd|pass|api[-_]?key|access[-_]?key|master[-_]?key|private[-_]?key|jwt|authorization|auth|cookie|credentials?|session[-_]?id|otp|pin|ssn|card[-_]?num|cardnumber|cc[-_]?num(?:ber)?|cvc|cvv|csc)|^key$/i;
 const SENSITIVE_NUMERIC_KEY_RE =
   /(?:^|[_-])(?:pin|cvv|cvc|csc|otp|ssn)$|card[-_]?num|cardnumber|cc[-_]?num(?:ber)?/i;
+const SENSITIVE_STORAGE_KEY_RE =
+  /(?:token|secret|password|passwd|pwd|pass|auth|jwt|session|sess|sid|csrf|xsrf|api[-_]?key|access[-_]?key|refresh|oauth|cookie|credential|bearer|private[-_]?key|pin|otp|ssn|card[-_]?num)|^__(?:Secure|Host)-|^(?:JSESSIONID|PHPSESSID|connect\.sid|ASP\.NET_SessionId|csrftoken)$/i;
 const NON_SECRET_TOKEN_COUNT_RE = /(?:^|[_-])tokens(?:[_-]?count)?$|tokens[_-]?(?:used|count|limit|remaining)$/i;
 const NOISE_IFRAME_URL_RE =
   /^(about:|javascript:|data:|chrome-extension:)|\/\/([^/]*\.)?(doubleclick\.net|googlesyndication\.com|googletagmanager\.com|google-analytics\.com|adservice\.google\.|criteo\.|amazon-adsystem\.com|adsrvr\.org|rubiconproject\.com|pubmatic\.com|taboola\.com|outbrain\.com|hotjar\.com|clarity\.ms|newrelic\.com|sentry\.io|connect\.facebook\.net|demdex\.net|omtrdc\.net)(\/|$)|facebook\.com\/tr(\/|\?|$)/i;
@@ -304,6 +309,36 @@ export function formatNetworkBodyDigest(
   return redacted.length > textLimit ? redacted.slice(0, textLimit) + '…' : redacted;
 }
 
+export function redactStorageValue(key: string, value: string): string {
+  const isUsage = NON_SECRET_TOKEN_COUNT_RE.test(key);
+  if (!isUsage && SENSITIVE_STORAGE_KEY_RE.test(key)) {
+    return `[REDACTED] (len=${value.length})`;
+  }
+  const trimmed = value.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const safe = JSON.stringify(redactJsonValue(parsed));
+      return safe.length > 140 ? safe.slice(0, 137) + '…' : safe;
+    } catch {
+      // fall through
+    }
+  }
+  const strRedacted = redactSecretStrings(value);
+  if (strRedacted !== value) {
+    return `[REDACTED] (len=${value.length})`;
+  }
+  const collapsed = value.replace(/\s+/g, ' ').trim();
+  return collapsed.length > 140 ? collapsed.slice(0, 137) + '…' : collapsed;
+}
+
+function formatBytes(n?: number): string {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '?';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 function modifierBitmask(mods?: string[]): number {
   let mask = 0;
   for (const m of mods ?? []) {
@@ -373,8 +408,63 @@ function sleep(ms: number): Promise<void> {
 export class BrowserEngine {
   private readonly tabRuntimes = new Map<number, TabRuntime>();
   private readonly tabLocks = new Map<number, Promise<void>>();
+  private readonly downloads = new Map<number, DownloadInfo & { observedAt: number }>();
+  private downloadListeners: Array<(d: DownloadInfo & { observedAt: number }) => void> = [];
 
   constructor(private readonly bridge: ExtensionBridge) {}
+
+  public onDownloadEvent(item: DownloadInfo): void {
+    const stamped = { ...item, observedAt: Date.now() };
+    this.downloads.set(item.id, stamped);
+    while (this.downloads.size > 50) {
+      const oldestKey = this.downloads.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.downloads.delete(oldestKey);
+    }
+    for (const fn of [...this.downloadListeners]) {
+      fn(stamped);
+    }
+  }
+
+  public async viewDownloads(input: { filter?: string; limit?: number } = {}): Promise<ToolResult> {
+    const limit = Math.max(1, Math.min(input.limit ?? 20, 100));
+    const live = await this.bridge
+      .call<DownloadInfo[]>('downloads.list', { limit })
+      .catch(() => [] as DownloadInfo[]);
+    const merged = new Map<number, DownloadInfo>();
+    for (const d of this.downloads.values()) merged.set(d.id, d);
+    for (const d of live) merged.set(d.id, d);
+
+    let items = Array.from(merged.values()).sort((a, b) => {
+      const ta = a.startTime ? Date.parse(a.startTime) : 0;
+      const tb = b.startTime ? Date.parse(b.startTime) : 0;
+      return tb - ta || b.id - a.id;
+    });
+
+    if (input.filter) {
+      const q = input.filter.toLowerCase();
+      items = items.filter(
+        (d) =>
+          (d.filename || '').toLowerCase().includes(q) ||
+          (d.url || '').toLowerCase().includes(q) ||
+          (d.mime || '').toLowerCase().includes(q),
+      );
+    }
+
+    const sliced = items.slice(0, limit);
+    if (sliced.length === 0) {
+      return { text: '(no matching Chrome downloads)', data: [] };
+    }
+    const lines = sliced.map((d) => {
+      const base = d.filename ? path.basename(d.filename) : '(unnamed)';
+      const size = formatBytes(d.totalBytes ?? d.bytesReceived);
+      const mimePart = d.mime ? `, ${d.mime}` : '';
+      const errPart = d.error ? ` err=${d.error}` : '';
+      const pathPart = d.filename ? ` -> ${d.filename}` : '';
+      return `#${d.id} [${d.state}] ${base} (${size}${mimePart})${errPart}${pathPart}`;
+    });
+    return { text: lines.join('\n'), data: sliced };
+  }
 
   private getRuntime(tabId: number): TabRuntime {
     let rt = this.tabRuntimes.get(tabId);
@@ -396,6 +486,7 @@ export class BrowserEngine {
         networkOrder: [],
         inFlightRequests: new Set(),
         dialogListeners: [],
+        responseListeners: [],
         emulated: false,
       };
       this.tabRuntimes.set(tabId, rt);
@@ -682,6 +773,7 @@ export class BrowserEngine {
         existing.mimeType = typeof resp.mimeType === 'string' ? resp.mimeType : undefined;
         existing.responseHeaders = redactHeaders(resp.headers as Record<string, unknown> | undefined);
         existing.durationMs = Date.now() - existing.ts;
+        for (const fn of [...rt.responseListeners]) fn(existing, false);
       }
       return;
     }
@@ -690,7 +782,11 @@ export class BrowserEngine {
       const requestId = String(params.requestId ?? '');
       rt.inFlightRequests.delete(requestId);
       const existing = rt.networkEntries.get(requestId);
-      if (existing) existing.durationMs = Date.now() - existing.ts;
+      if (existing) {
+        existing.durationMs = Date.now() - existing.ts;
+        existing.finishedAt = Date.now();
+        for (const fn of [...rt.responseListeners]) fn(existing, true);
+      }
       return;
     }
 
@@ -701,6 +797,8 @@ export class BrowserEngine {
       if (existing) {
         existing.failed = String(params.errorText ?? 'failed');
         existing.durationMs = Date.now() - existing.ts;
+        existing.finishedAt = Date.now();
+        for (const fn of [...rt.responseListeners]) fn(existing, true);
       }
     }
   }
@@ -1513,6 +1611,10 @@ export class BrowserEngine {
         return await this.captureScreenshot(tabId, input);
       }
 
+      if (mode === 'downloads') {
+        return await this.viewDownloads({ filter: input.filter, limit: input.limit });
+      }
+
       if (mode === 'pdf') {
         const pdf = await this.cdp<{ data: string }>(tabId, 'Page.printToPDF', {
           printBackground: true,
@@ -1797,40 +1899,55 @@ export class BrowserEngine {
     }
 
     const stepOutputs: string[] = [];
+    const batchStartedAt = Date.now();
+    const needsResponseWait = steps.some((s) => s.action === 'wait' && Boolean(s.responseUrl));
 
     await this.withTabLock(tabId, async () => {
       const rt = this.getRuntime(tabId);
+      let tempNetworkEnabled = false;
+      if (needsResponseWait && !rt.networkEnabled) {
+        await this.cdp(tabId, 'Network.enable');
+        rt.networkEnabled = true;
+        tempNetworkEnabled = true;
+      }
       if (!this.useQuietScripting(tabId)) {
         await this.ensurePageDomain(tabId);
       }
-      for (let i = 0; i < steps.length; i++) {
-        const step = steps[i]!;
-        const nextStep = steps[i + 1];
-        const expectDialog = step.action !== 'dialog' && nextStep?.action === 'dialog';
-        // Pre-arm dialog handler if the immediately following step is `dialog`, preventing click deadlock!
-        if (expectDialog) {
-          await this.ensurePageDomain(tabId);
-          rt.preArmedDialog = {
-            accept: nextStep.accept !== false,
-            promptText: nextStep.promptText,
-          };
-        }
-        const summary = await this.runSingleStep(tabId, step, expectDialog);
-        stepOutputs.push(summary);
+      try {
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i]!;
+          const nextStep = steps[i + 1];
+          const expectDialog = step.action !== 'dialog' && nextStep?.action === 'dialog';
+          // Pre-arm dialog handler if the immediately following step is `dialog`, preventing click deadlock!
+          if (expectDialog) {
+            await this.ensurePageDomain(tabId);
+            rt.preArmedDialog = {
+              accept: nextStep.accept !== false,
+              promptText: nextStep.promptText,
+            };
+          }
+          const summary = await this.runSingleStep(tabId, step, expectDialog, batchStartedAt);
+          stepOutputs.push(summary);
 
-        if (nextStep?.action === 'dialog' && rt.preArmedDialog === undefined) {
-          // Pre-armed handler already fired and handled the dialog during `step`!
-          stepOutputs.push(`dialog ${nextStep.accept !== false ? 'accepted' : 'dismissed'} (handled inline)`);
-          i++;
-          continue;
-        }
-        rt.preArmedDialog = undefined;
+          if (nextStep?.action === 'dialog' && rt.preArmedDialog === undefined) {
+            // Pre-armed handler already fired and handled the dialog during `step`!
+            stepOutputs.push(`dialog ${nextStep.accept !== false ? 'accepted' : 'dismissed'} (handled inline)`);
+            i++;
+            continue;
+          }
+          rt.preArmedDialog = undefined;
 
-        if (rt.pendingDialog && nextStep?.action !== 'dialog') {
-          stepOutputs.push(
-            `⚠ JavaScript ${rt.pendingDialog.type} dialog open: "${rt.pendingDialog.message}" — call act({ action: "dialog", accept: true|false }) to answer it.`,
-          );
-          break;
+          if (rt.pendingDialog && nextStep?.action !== 'dialog') {
+            stepOutputs.push(
+              `⚠ JavaScript ${rt.pendingDialog.type} dialog open: "${rt.pendingDialog.message}" — call act({ action: "dialog", accept: true|false }) to answer it.`,
+            );
+            break;
+          }
+        }
+      } finally {
+        if (tempNetworkEnabled) {
+          await this.cdp(tabId, 'Network.disable').catch(() => undefined);
+          rt.networkEnabled = false;
         }
       }
     });
@@ -2218,7 +2335,134 @@ export class BrowserEngine {
     }
   }
 
-  private async runSingleStep(tabId: number, step: ActStep, expectDialog = false): Promise<string> {
+  private async waitForResponseMatch(
+    tabId: number,
+    opts: { urlPart: string; status?: number; method?: string; includeBody?: boolean; sinceTs: number; timeoutMs: number },
+  ): Promise<string> {
+    const rt = this.getRuntime(tabId);
+    const needle = opts.urlPart.toLowerCase();
+    const wantMethod = opts.method?.toUpperCase();
+    const matches = (e: NetworkEntry, finished: boolean): boolean => {
+      if (e.ts < opts.sinceTs - 500) return false;
+      if (!e.url.toLowerCase().includes(needle)) return false;
+      if (wantMethod && e.method.toUpperCase() !== wantMethod) return false;
+      if (opts.status !== undefined && e.status !== opts.status) return false;
+      if (e.failed) return true;
+      if (opts.includeBody) return Boolean(finished || e.finishedAt !== undefined);
+      return e.status !== undefined;
+    };
+
+    let matched: NetworkEntry | undefined;
+    for (let i = rt.networkOrder.length - 1; i >= 0; i--) {
+      const e = rt.networkEntries.get(rt.networkOrder[i]!);
+      if (e && matches(e, e.finishedAt !== undefined)) {
+        matched = e;
+        break;
+      }
+    }
+
+    if (!matched) {
+      matched = await new Promise<NetworkEntry>((resolve, reject) => {
+        const onEvent = (entry: NetworkEntry, finished: boolean) => {
+          if (matches(entry, finished)) {
+            cleanup();
+            resolve(entry);
+          }
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(
+              `Timed out after ${opts.timeoutMs}ms waiting for response matching "${opts.urlPart}"${opts.status ? ` (status ${opts.status})` : ''}`,
+            ),
+          );
+        }, opts.timeoutMs);
+        const cleanup = () => {
+          clearTimeout(timer);
+          const idx = rt.responseListeners.indexOf(onEvent);
+          if (idx !== -1) rt.responseListeners.splice(idx, 1);
+        };
+        rt.responseListeners.push(onEvent);
+      });
+    }
+
+    const dur = matched.durationMs !== undefined ? ` ${matched.durationMs}ms` : '';
+    let line = `wait response ${matched.method} ${matched.status ?? matched.failed ?? 'pending'}${dur} [id=${matched.requestId}] ${compactDisplayUrl(matched.url, 110)}`;
+    if (opts.includeBody && !matched.failed) {
+      try {
+        const bodyRes = await this.cdp<{ body: string; base64Encoded?: boolean }>(tabId, 'Network.getResponseBody', {
+          requestId: matched.requestId,
+        });
+        if (bodyRes.body && !bodyRes.base64Encoded) {
+          line += `\n  body: ${formatNetworkBodyDigest(bodyRes.body, { requestId: matched.requestId, expanded: true })}`;
+        }
+      } catch {
+        // body may be empty or evicted
+      }
+    }
+    return line;
+  }
+
+  private async waitForDownloadMatch(opts: {
+    filter?: string;
+    sinceTs: number;
+    timeoutMs: number;
+  }): Promise<string> {
+    const needle = opts.filter?.toLowerCase();
+    const matches = (d: DownloadInfo & { observedAt: number }): boolean => {
+      if (d.observedAt < opts.sinceTs - 1500) return false;
+      if (d.state !== 'complete' && d.state !== 'interrupted') return false;
+      if (needle) {
+        return (
+          (d.filename || '').toLowerCase().includes(needle) ||
+          (d.url || '').toLowerCase().includes(needle)
+        );
+      }
+      return true;
+    };
+
+    let matched: (DownloadInfo & { observedAt: number }) | undefined;
+    for (const d of this.downloads.values()) {
+      if (matches(d)) {
+        matched = d;
+        break;
+      }
+    }
+
+    if (!matched) {
+      matched = await new Promise<DownloadInfo & { observedAt: number }>((resolve, reject) => {
+        const onDl = (d: DownloadInfo & { observedAt: number }) => {
+          if (matches(d)) {
+            cleanup();
+            resolve(d);
+          }
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(
+              `Timed out after ${opts.timeoutMs}ms waiting for Chrome download${opts.filter ? ` matching "${opts.filter}"` : ''}`,
+            ),
+          );
+        }, opts.timeoutMs);
+        const cleanup = () => {
+          clearTimeout(timer);
+          const idx = this.downloadListeners.indexOf(onDl);
+          if (idx !== -1) this.downloadListeners.splice(idx, 1);
+        };
+        this.downloadListeners.push(onDl);
+      });
+    }
+
+    if (matched.state === 'interrupted') {
+      throw new Error(`Download #${matched.id} interrupted: ${matched.error ?? 'unknown error'}`);
+    }
+    const base = matched.filename ? path.basename(matched.filename) : '(unnamed)';
+    const size = formatBytes(matched.totalBytes ?? matched.bytesReceived);
+    return `download complete #${matched.id}: ${base} (${size}) -> ${matched.filename}`;
+  }
+
+  private async runSingleStep(tabId: number, step: ActStep, expectDialog = false, batchStartedAt = Date.now()): Promise<string> {
     const rt = this.getRuntime(tabId);
     const quiet = this.useQuietScripting(tabId);
 
@@ -2834,11 +3078,28 @@ export class BrowserEngine {
       }
 
       case 'wait': {
+        const timeoutMs = step.timeoutMs ?? 15_000;
+        if (step.responseUrl) {
+          return await this.waitForResponseMatch(tabId, {
+            urlPart: step.responseUrl,
+            status: step.status,
+            method: step.method,
+            includeBody: step.includeBody,
+            sinceTs: batchStartedAt,
+            timeoutMs,
+          });
+        }
+        if (step.download) {
+          return await this.waitForDownloadMatch({
+            filter: typeof step.download === 'string' ? step.download : undefined,
+            sinceTs: batchStartedAt,
+            timeoutMs,
+          });
+        }
         if (typeof step.ms === 'number' && !step.selector && !step.text && !step.url) {
           await sleep(Math.min(step.ms, 30_000));
           return `wait ${step.ms}ms`;
         }
-        const timeoutMs = step.timeoutMs ?? 15_000;
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
           const matched = quiet
@@ -3161,6 +3422,163 @@ export class BrowserEngine {
           disabled.push('network');
         }
         return { text: disabled.length ? `Capture stopped: ${disabled.join(', ')}` : 'Capture was not active.', tabId };
+      }
+
+      if (input.action === 'storage') {
+        const storageOp = input.storageOp ?? 'read';
+        const storageType = input.storageType ?? 'all';
+        const filter = input.filter?.toLowerCase();
+        const keyTarget = input.key;
+        const sections: string[] = [];
+        const data: Record<string, unknown> = {};
+
+        const wantsWebStorage =
+          storageType === 'all' || storageType === 'localStorage' || storageType === 'sessionStorage';
+        if (wantsWebStorage) {
+          const storageArgs = { storageOp, storageType, filter: input.filter, key: keyTarget };
+          const webRes = await this.runDomOp<{
+            ok: boolean;
+            origin?: string;
+            localStorage?: Array<{ key: string; value: string; length: number }>;
+            sessionStorage?: Array<{ key: string; value: string; length: number }>;
+            clearedLocal?: number;
+            clearedSession?: number;
+          }>(tabId, 'storage', storageArgs, () => {
+            const p = JSON.stringify(storageArgs);
+            return `(() => {
+              const cfg = ${p};
+              const op = cfg.storageOp === 'clear' ? 'clear' : 'read';
+              const type = cfg.storageType || 'all';
+              const flt = cfg.filter ? String(cfg.filter).toLowerCase() : null;
+              const kt = cfg.key ? String(cfg.key) : null;
+              const readS = (s) => {
+                const out = [];
+                try {
+                  for (let i = 0; i < s.length; i++) {
+                    const k = s.key(i);
+                    if (k === null) continue;
+                    if (kt && k !== kt) continue;
+                    if (flt && !k.toLowerCase().includes(flt)) continue;
+                    const v = s.getItem(k) || '';
+                    out.push({ key: k, value: v.slice(0, 500), length: v.length });
+                    if (out.length >= 100) break;
+                  }
+                } catch {}
+                return out;
+              };
+              const clearS = (s) => {
+                try {
+                  if (kt) { if (s.getItem(kt) !== null) { s.removeItem(kt); return 1; } return 0; }
+                  if (flt) {
+                    const rm = [];
+                    for (let i = 0; i < s.length; i++) { const k = s.key(i); if (k && k.toLowerCase().includes(flt)) rm.push(k); }
+                    for (const k of rm) s.removeItem(k);
+                    return rm.length;
+                  }
+                  const n = s.length; s.clear(); return n;
+                } catch { return 0; }
+              };
+              const res = { ok: true, origin: location.origin };
+              if (op === 'clear') {
+                if (type === 'all' || type === 'localStorage') res.clearedLocal = clearS(window.localStorage);
+                if (type === 'all' || type === 'sessionStorage') res.clearedSession = clearS(window.sessionStorage);
+              } else {
+                if (type === 'all' || type === 'localStorage') res.localStorage = readS(window.localStorage);
+                if (type === 'all' || type === 'sessionStorage') res.sessionStorage = readS(window.sessionStorage);
+              }
+              return res;
+            })()`;
+          });
+
+          if (storageOp === 'clear') {
+            if (webRes?.clearedLocal !== undefined) {
+              sections.push(`localStorage: cleared ${webRes.clearedLocal} key(s)`);
+              data.clearedLocal = webRes.clearedLocal;
+            }
+            if (webRes?.clearedSession !== undefined) {
+              sections.push(`sessionStorage: cleared ${webRes.clearedSession} key(s)`);
+              data.clearedSession = webRes.clearedSession;
+            }
+          } else {
+            if (webRes?.localStorage) {
+              const safe = webRes.localStorage.map((e) => ({ key: e.key, value: redactStorageValue(e.key, e.value) }));
+              data.localStorage = safe;
+              sections.push(
+                safe.length
+                  ? `localStorage (${safe.length}):\n` + safe.map((e) => `  ${e.key} = ${e.value}`).join('\n')
+                  : 'localStorage: (empty)',
+              );
+            }
+            if (webRes?.sessionStorage) {
+              const safe = webRes.sessionStorage.map((e) => ({ key: e.key, value: redactStorageValue(e.key, e.value) }));
+              data.sessionStorage = safe;
+              sections.push(
+                safe.length
+                  ? `sessionStorage (${safe.length}):\n` + safe.map((e) => `  ${e.key} = ${e.value}`).join('\n')
+                  : 'sessionStorage: (empty)',
+              );
+            }
+          }
+        }
+
+        if (storageType === 'all' || storageType === 'cookies') {
+          const tabUrl = await this.getTabUrl(tabId);
+          const cookieRes = await this.cdp<{
+            cookies?: Array<{
+              name: string;
+              value: string;
+              domain: string;
+              path: string;
+              httpOnly?: boolean;
+              secure?: boolean;
+              sameSite?: string;
+            }>;
+          }>(tabId, 'Network.getCookies', tabUrl ? { urls: [tabUrl] } : {});
+          let cookies = cookieRes.cookies ?? [];
+          if (keyTarget) cookies = cookies.filter((c) => c.name === keyTarget);
+          else if (filter) cookies = cookies.filter((c) => c.name.toLowerCase().includes(filter) || c.domain.toLowerCase().includes(filter));
+
+          if (storageOp === 'clear') {
+            let deleted = 0;
+            for (const c of cookies) {
+              await this.cdp(tabId, 'Network.deleteCookies', {
+                name: c.name,
+                url: tabUrl || undefined,
+                domain: c.domain,
+                path: c.path,
+              }).catch(() => undefined);
+              deleted++;
+            }
+            data.clearedCookies = deleted;
+            sections.push(`cookies: cleared ${deleted} cookie(s)`);
+          } else {
+            const safeCookies = cookies.slice(0, 60).map((c) => ({
+              name: c.name,
+              value: redactStorageValue(c.name, c.value),
+              domain: c.domain,
+              path: c.path,
+              httpOnly: Boolean(c.httpOnly),
+              secure: Boolean(c.secure),
+              sameSite: c.sameSite,
+            }));
+            data.cookies = safeCookies;
+            sections.push(
+              safeCookies.length
+                ? `cookies (${safeCookies.length}${cookies.length > 60 ? ` of ${cookies.length}` : ''}):\n` +
+                    safeCookies
+                      .map((c) => {
+                        const flags = [c.httpOnly ? 'HttpOnly' : '', c.secure ? 'Secure' : '', c.sameSite ? `SameSite=${c.sameSite}` : '']
+                          .filter(Boolean)
+                          .join(',');
+                        return `  ${c.name} = ${c.value}${flags ? ` [${flags}]` : ''}`;
+                      })
+                      .join('\n')
+                : 'cookies: (none)',
+            );
+          }
+        }
+
+        return { text: sections.join('\n\n') || '(no storage data)', tabId, data };
       }
 
       throw new Error(`Unsupported manage action for tab: ${String(input.action)}`);
