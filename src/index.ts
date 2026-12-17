@@ -14,6 +14,7 @@ export {
   computeSnapshotDiff,
 } from './daemon/snapshot-script.js';
 export { dispatchDomOp } from './shared/dom-ops.js';
+export { decodeBase64Prefix, readImageDimensions } from './shared/image-dim.js';
 export {
   APP_BUILD_HASH,
   computeChromeExtensionId,

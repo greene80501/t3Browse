@@ -9,6 +9,7 @@ import type {
   TabOwnership,
   TaskGroupSummary,
 } from '../shared/protocol.js';
+import { decodeBase64Prefix, readImageDimensions } from '../shared/image-dim.js';
 import {
   isRestrictedChromeUrl,
   matchProtectedDomain,
@@ -1205,11 +1206,23 @@ async function captureVisibleTabQuiet(params: Record<string, unknown>): Promise<
   if (commaIdx < 0) return { ok: false, reason: 'invalid_data_url' };
   let base64 = dataUrl.slice(commaIdx + 1);
 
-  // Downscale cleanly in OffscreenCanvas if larger than maxDim (keeps vision token cost tiny!)
-  if (typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap === 'function') {
+  // Fast header check: skip OffscreenCanvas decode/re-encode completely when already within maxDim!
+  let needsResize = true;
+  try {
+    const headBytes = decodeBase64Prefix(base64, 32768);
+    const dims = readImageDimensions(headBytes);
+    if (dims && dims.width <= maxDim && dims.height <= maxDim) {
+      needsResize = false;
+    }
+  } catch {
+    // Fall back to bitmap dimension check below
+  }
+
+  // Downscale cleanly in OffscreenCanvas only when larger than maxDim (keeps vision token cost tiny!)
+  if (needsResize && typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap === 'function') {
     try {
-      const resp = await fetch(dataUrl);
-      const blob = await resp.blob();
+      const fullBytes = decodeBase64Prefix(base64);
+      const blob = new Blob([fullBytes.buffer as ArrayBuffer], { type: mimeType });
       const bitmap = await createImageBitmap(blob);
       const w = bitmap.width;
       const h = bitmap.height;
