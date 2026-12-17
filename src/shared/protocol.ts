@@ -1,0 +1,280 @@
+export type TabOwnership = 'user' | 'owned' | 'borrowed';
+
+export type ChromeGroupColor =
+  | 'grey'
+  | 'blue'
+  | 'red'
+  | 'yellow'
+  | 'green'
+  | 'pink'
+  | 'purple'
+  | 'cyan'
+  | 'orange';
+
+export interface ChromeTabInfo {
+  tabId: number;
+  windowId: number;
+  index: number;
+  url: string;
+  title: string;
+  active: boolean;
+  pinned: boolean;
+  auditing?: boolean;
+  groupId: number;
+  groupTitle?: string;
+  groupColor?: ChromeGroupColor;
+  groupCollapsed?: boolean;
+  ownership: TabOwnership;
+  task?: string;
+  keepOpen?: boolean;
+  attached: boolean;
+  lastUsedAt?: number;
+}
+
+export interface TaskGroupSummary {
+  task: string;
+  groupId?: number;
+  color?: ChromeGroupColor;
+  tabIds: number[];
+  collapsed?: boolean;
+}
+
+export interface ExtensionStatus {
+  connected: boolean;
+  extensionId?: string;
+  extensionVersion?: string;
+  userAgent?: string;
+  attachedTabIds: number[];
+  ownedTabIds: number[];
+  borrowedTabIds: number[];
+  taskGroups: TaskGroupSummary[];
+}
+
+// ── Extension <-> Daemon WebSocket Wire Protocol ───────────────────────────
+
+export type ExtMethod =
+  | 'tabs.list'
+  | 'tabs.open'
+  | 'tabs.attachUser'
+  | 'tabs.close'
+  | 'tabs.release'
+  | 'tabs.finishTask'
+  | 'tabs.focus'
+  | 'tabs.groupUpdate'
+  | 'debugger.attach'
+  | 'debugger.detach'
+  | 'debugger.send'
+  | 'window.resize'
+  | 'status';
+
+export interface DaemonToExtRequest {
+  type: 'request';
+  id: string;
+  method: ExtMethod;
+  params?: Record<string, unknown>;
+}
+
+export interface DaemonToExtHelloAck {
+  type: 'hello_ack';
+  daemonVersion: string;
+  port: number;
+}
+
+export interface WirePing {
+  type: 'ping';
+  ts: number;
+}
+
+export interface WirePong {
+  type: 'pong';
+  ts: number;
+}
+
+export type DaemonToExtMessage = DaemonToExtRequest | DaemonToExtHelloAck | WirePing | WirePong;
+
+export interface ExtToDaemonHello {
+  type: 'hello';
+  token: string;
+  extensionId: string;
+  version: string;
+  userAgent?: string;
+}
+
+export interface ExtToDaemonResponse {
+  type: 'response';
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+  code?: string;
+}
+
+export interface ExtToDaemonEvent {
+  type: 'event';
+  event: 'cdp' | 'tab.removed' | 'tab.updated' | 'tab.detached' | 'group.removed' | 'tab.adopted';
+  payload: Record<string, unknown>;
+}
+
+export type ExtToDaemonMessage =
+  | ExtToDaemonHello
+  | ExtToDaemonResponse
+  | ExtToDaemonEvent
+  | WirePing
+  | WirePong;
+
+// ── Tool API Contracts (MCP / CLI -> Daemon HTTP) ──────────────────────────
+
+export interface TabsToolInput {
+  action: 'list' | 'open' | 'use' | 'close' | 'release' | 'finish' | 'group';
+  url?: string;
+  title?: string;
+  query?: string;
+  tabId?: number;
+  active?: boolean;
+  task?: string;
+  newTitle?: string;
+  color?: ChromeGroupColor;
+  focus?: boolean;
+  collapsed?: boolean;
+  keepOpen?: boolean;
+  openIfMissing?: boolean;
+  forceCloseUserTab?: boolean;
+  view?: 'none' | 'snapshot' | 'interactive' | 'outline' | 'text' | 'markdown';
+  maxChars?: number;
+  clientId?: string;
+}
+
+export interface ViewToolInput {
+  tabId?: number;
+  mode?:
+    | 'snapshot'
+    | 'diff'
+    | 'outline'
+    | 'text'
+    | 'markdown'
+    | 'html'
+    | 'tables'
+    | 'links'
+    | 'find'
+    | 'screenshot'
+    | 'console'
+    | 'network'
+    | 'pdf';
+  selector?: string;
+  section?: string;
+  find?: string;
+  ref?: string;
+  scope?: 'auto' | 'main' | 'full';
+  interactiveOnly?: boolean;
+  rawHtml?: boolean;
+  maxChars?: number;
+  fullPage?: boolean;
+  format?: 'jpeg' | 'png' | 'webp';
+  quality?: number;
+  maxDim?: number;
+  savePath?: string;
+  filter?: string;
+  level?: 'all' | 'error' | 'warn' | 'info' | 'log';
+  limit?: number;
+  clear?: boolean;
+  includeBodies?: boolean;
+  clientId?: string;
+}
+
+export type ActionType =
+  | 'goto'
+  | 'back'
+  | 'forward'
+  | 'reload'
+  | 'click'
+  | 'dblclick'
+  | 'rightclick'
+  | 'hover'
+  | 'fill'
+  | 'type'
+  | 'press'
+  | 'select'
+  | 'check'
+  | 'uncheck'
+  | 'drag'
+  | 'scroll'
+  | 'wait'
+  | 'upload'
+  | 'dialog'
+  | 'eval';
+
+export interface ActStep {
+  action: ActionType;
+  ref?: string;
+  selector?: string;
+  label?: string;
+  role?: string;
+  x?: number;
+  y?: number;
+  toRef?: string;
+  toSelector?: string;
+  toX?: number;
+  toY?: number;
+  url?: string;
+  value?: string;
+  text?: string;
+  key?: string;
+  files?: string[];
+  accept?: boolean;
+  promptText?: string;
+  code?: string;
+  mainWorld?: boolean;
+  delayMs?: number;
+  submit?: boolean;
+  clear?: boolean;
+  deltaX?: number;
+  deltaY?: number;
+  direction?: 'up' | 'down' | 'left' | 'right' | 'top' | 'bottom';
+  ms?: number;
+  timeoutMs?: number;
+  waitUntil?: 'domcontentloaded' | 'load' | 'networkidle';
+  modifiers?: Array<'Alt' | 'Control' | 'Meta' | 'Shift'>;
+}
+
+export interface ActToolInput extends Partial<ActStep> {
+  tabId?: number;
+  steps?: ActStep[];
+  returnView?: 'none' | 'diff' | 'snapshot' | 'text' | 'screenshot';
+  clientId?: string;
+}
+
+export interface RunToolInput {
+  tabId?: number;
+  code: string;
+  timeoutMs?: number;
+  clientId?: string;
+}
+
+export interface ManageToolInput {
+  action: 'resize' | 'emulate' | 'reset_emulation' | 'capture_start' | 'capture_stop' | 'status';
+  tabId?: number;
+  width?: number;
+  height?: number;
+  deviceScaleFactor?: number;
+  mobile?: boolean;
+  colorScheme?: 'dark' | 'light' | 'no-preference';
+  userAgent?: string;
+  latitude?: number;
+  longitude?: number;
+  accuracy?: number;
+  timezone?: string;
+  windowResize?: boolean;
+  console?: boolean;
+  network?: boolean;
+  clientId?: string;
+}
+
+export interface ToolResult {
+  text: string;
+  tabId?: number;
+  data?: unknown;
+  image?: {
+    mimeType: string;
+    base64: string;
+  };
+}

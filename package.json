@@ -1,0 +1,41 @@
+{
+  "name": "t3browse",
+  "version": "0.1.0",
+  "description": "Token-efficient real-Chrome browser control for AI agents (T3 Code, Claude Code, Codex, Antigravity, OpenCode) with named task tab groups and in-place existing-tab attachment.",
+  "license": "MIT",
+  "author": "greene80501",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/greene80501/t3Browse.git"
+  },
+  "homepage": "https://github.com/greene80501/t3Browse#readme",
+  "bugs": {
+    "url": "https://github.com/greene80501/t3Browse/issues"
+  },
+  "type": "module",
+  "bin": {
+    "t3browse": "./dist/bin.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "bench": "node bench/benchmark.mjs",
+    "bench:tokens": "node bench/token-bench.mjs",
+    "setup": "node scripts/build.mjs && node dist/bin.mjs setup",
+    "status": "node dist/bin.mjs status",
+    "daemon": "node dist/bin.mjs daemon"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "ws": "^8.18.2",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.1.12",
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.1",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3"
+  }
+}

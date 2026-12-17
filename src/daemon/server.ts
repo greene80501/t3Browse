@@ -1,0 +1,914 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  APP_VERSION,
+  clearDaemonStateIfOwned,
+  DEFAULT_BORROWED_DETACH_IDLE_MS,
+  DEFAULT_CLIENT_EXIT_GRACE_MS,
+  DEFAULT_DAEMON_IDLE_SHUTDOWN_MS,
+  DEFAULT_OWNED_IDLE_TTL_MS,
+  FALLBACK_PORTS,
+  getConfiguredPort,
+  getOrCreateToken,
+  PINNED_EXTENSION_ID,
+  timingSafeEqualStr,
+  writeDaemonState,
+} from '../shared/config.js';
+import type {
+  ActStep,
+  ActToolInput,
+  ChromeTabInfo,
+  DaemonToExtMessage,
+  ExtensionStatus,
+  ExtToDaemonMessage,
+  ManageToolInput,
+  RunToolInput,
+  TabsToolInput,
+  ToolResult,
+  ViewToolInput,
+} from '../shared/protocol.js';
+import {
+  compactDisplayUrl,
+  findBestMatchingTab,
+  isRestrictedChromeUrl,
+  normalizeNavigateUrl,
+} from '../shared/url-match.js';
+import { BrowserEngine, type ExtensionBridge } from './browser-engine.js';
+import { executeRunScript } from './sandbox.js';
+
+interface PendingExtCall {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ClientSession {
+  clientId: string;
+  currentTabId?: number;
+  ownedTabIds: Set<number>;
+  borrowedTabIds: Set<number>;
+  tasks: Set<string>;
+  lastSeenAt: number;
+  disconnectTimer?: ReturnType<typeof setTimeout>;
+}
+
+export interface DaemonOptions {
+  port?: number;
+  token?: string;
+  allowAnyExtensionOrigin?: boolean;
+  borrowedIdleDetachMs?: number;
+  ownedIdleTtlMs?: number;
+  clientExitGraceMs?: number;
+  daemonIdleShutdownMs?: number;
+  writeStateFile?: boolean;
+}
+
+export class T3BrowseDaemon implements ExtensionBridge {
+  private readonly token: string;
+  private readonly allowAnyExtensionOrigin: boolean;
+  private readonly borrowedIdleDetachMs: number;
+  private readonly ownedIdleTtlMs: number;
+  private readonly clientExitGraceMs: number;
+  private readonly daemonIdleShutdownMs: number;
+  private readonly shouldWriteStateFile: boolean;
+
+  private server: http.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private extSocket: WebSocket | null = null;
+  private extReady = false;
+  private extInfo: { extensionId?: string; version?: string; userAgent?: string } = {};
+  private extWaiters: Array<{ resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
+
+  private readonly pendingCalls = new Map<string, PendingExtCall>();
+  private readonly clients = new Map<string, ClientSession>();
+  private readonly tabStateStore = new Map<number, Record<string, unknown>>();
+  private readonly tabTouchTimes = new Map<number, { ownership: 'owned' | 'borrowed'; lastUsedAt: number; keepOpen?: boolean }>();
+
+  public readonly engine: BrowserEngine;
+  public port = 0;
+  private lastActivityAt = Date.now();
+  private sweepInterval: ReturnType<typeof setInterval> | null = null;
+  private closing = false;
+
+  constructor(opts: DaemonOptions = {}) {
+    this.token = opts.token ?? getOrCreateToken();
+    this.allowAnyExtensionOrigin = opts.allowAnyExtensionOrigin ?? process.env.T3BROWSE_ALLOW_ANY_EXT === '1';
+    this.borrowedIdleDetachMs = opts.borrowedIdleDetachMs ?? Number(process.env.T3BROWSE_BORROWED_DETACH_MS || DEFAULT_BORROWED_DETACH_IDLE_MS);
+    this.ownedIdleTtlMs = opts.ownedIdleTtlMs ?? Number(process.env.T3BROWSE_OWNED_IDLE_TTL_MS || DEFAULT_OWNED_IDLE_TTL_MS);
+    this.clientExitGraceMs = opts.clientExitGraceMs ?? DEFAULT_CLIENT_EXIT_GRACE_MS;
+    this.daemonIdleShutdownMs = opts.daemonIdleShutdownMs ?? Number(process.env.T3BROWSE_IDLE_SHUTDOWN_MS || DEFAULT_DAEMON_IDLE_SHUTDOWN_MS);
+    this.shouldWriteStateFile = opts.writeStateFile ?? true;
+    this.engine = new BrowserEngine(this);
+  }
+
+  public isConnected(): boolean {
+    return Boolean(this.extSocket && this.extReady && this.extSocket.readyState === 1);
+  }
+
+  public async start(requestedPort?: number): Promise<number> {
+    const candidates =
+      requestedPort !== undefined
+        ? [requestedPort]
+        : [getConfiguredPort(), ...FALLBACK_PORTS.filter((p) => p !== getConfiguredPort())];
+
+    let lastErr: unknown;
+    for (const candidate of candidates) {
+      try {
+        await this.bindOnPort(candidate);
+        this.port = candidate === 0 ? (this.server!.address() as { port: number }).port : candidate;
+        if (this.shouldWriteStateFile) {
+          writeDaemonState({
+            pid: process.pid,
+            port: this.port,
+            version: APP_VERSION,
+            startedAt: Date.now(),
+          });
+        }
+        this.startSweeper();
+        return this.port;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'EADDRINUSE') throw err;
+      }
+    }
+    throw lastErr ?? new Error('Unable to bind t3Browse daemon on any port');
+  }
+
+  private bindOnPort(port: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const server = http.createServer((req, res) => {
+        void this.handleHttp(req, res);
+      });
+      const wss = new WebSocketServer({ noServer: true });
+
+      server.on('upgrade', (req, socket, head) => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (url.pathname !== '/ext') {
+          socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const origin = String(req.headers.origin ?? '');
+        const expectedOrigin = `chrome-extension://${PINNED_EXTENSION_ID}`;
+        if (!this.allowAnyExtensionOrigin && origin !== expectedOrigin) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          this.handleExtensionSocket(ws);
+        });
+      });
+
+      const onErr = (err: Error) => {
+        server.removeListener('listening', onListen);
+        reject(err);
+      };
+      const onListen = () => {
+        server.removeListener('error', onErr);
+        this.server = server;
+        this.wss = wss;
+        resolve();
+      };
+
+      server.once('error', onErr);
+      server.once('listening', onListen);
+      server.listen(port, '127.0.0.1');
+    });
+  }
+
+  public async stop(): Promise<void> {
+    if (this.closing) return;
+    this.closing = true;
+    if (this.sweepInterval) {
+      clearInterval(this.sweepInterval);
+      this.sweepInterval = null;
+    }
+    for (const c of this.clients.values()) {
+      if (c.disconnectTimer) clearTimeout(c.disconnectTimer);
+    }
+    for (const waiter of this.extWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('Daemon shutting down'));
+    }
+    this.extWaiters = [];
+    for (const [id, pending] of this.pendingCalls.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('Daemon shutting down'));
+      this.pendingCalls.delete(id);
+    }
+    if (this.extSocket) {
+      try { this.extSocket.close(); } catch { /* ignore */ }
+      this.extSocket = null;
+      this.extReady = false;
+    }
+    if (this.wss) {
+      this.wss.close();
+      this.wss = null;
+    }
+    if (this.server) {
+      this.server.closeAllConnections?.();
+      await new Promise<void>((r) => this.server!.close(() => r()));
+      this.server = null;
+    }
+    if (this.shouldWriteStateFile) {
+      clearDaemonStateIfOwned(process.pid);
+    }
+  }
+
+  // ── Extension WebSocket Handling ─────────────────────────────────────────
+
+  private handleExtensionSocket(ws: WebSocket): void {
+    let authed = false;
+    const authTimeout = setTimeout(() => {
+      if (!authed) {
+        try { ws.close(4001, 'Auth timeout'); } catch { /* ignore */ }
+      }
+    }, 5000);
+
+    ws.on('message', (raw) => {
+      let msg: ExtToDaemonMessage;
+      try {
+        msg = JSON.parse(raw.toString('utf8')) as ExtToDaemonMessage;
+      } catch {
+        return;
+      }
+
+      if (!authed) {
+        if (msg.type !== 'hello') {
+          ws.close(4002, 'Expected hello');
+          return;
+        }
+        if (!timingSafeEqualStr(String(msg.token ?? ''), this.token)) {
+          ws.close(4003, 'Invalid token');
+          return;
+        }
+        clearTimeout(authTimeout);
+        authed = true;
+
+        // Replace any previous extension socket cleanly
+        if (this.extSocket && this.extSocket !== ws) {
+          try { this.extSocket.close(1000, 'Replaced by newer connection'); } catch { /* ignore */ }
+        }
+        this.extSocket = ws;
+        this.extReady = true;
+        this.extInfo = {
+          extensionId: msg.extensionId,
+          version: msg.version,
+          userAgent: msg.userAgent,
+        };
+
+        this.sendToExtension({ type: 'hello_ack', daemonVersion: APP_VERSION, port: this.port });
+
+        // Wake any calls waiting for extension to connect
+        const waiters = this.extWaiters.splice(0);
+        for (const w of waiters) {
+          clearTimeout(w.timer);
+          w.resolve();
+        }
+        return;
+      }
+
+      if (msg.type === 'ping') {
+        this.sendToExtension({ type: 'pong', ts: msg.ts });
+        return;
+      }
+
+      if (msg.type === 'pong') return;
+
+      if (msg.type === 'response') {
+        const pending = this.pendingCalls.get(msg.id);
+        if (!pending) return;
+        this.pendingCalls.delete(msg.id);
+        clearTimeout(pending.timer);
+        if (msg.ok) pending.resolve(msg.result);
+        else pending.reject(new Error(msg.error || 'Extension error'));
+        return;
+      }
+
+      if (msg.type === 'event') {
+        this.handleExtensionEvent(msg.event, msg.payload);
+      }
+    });
+
+    ws.on('close', () => {
+      clearTimeout(authTimeout);
+      if (this.extSocket === ws) {
+        this.extSocket = null;
+        this.extReady = false;
+        for (const [id, pending] of this.pendingCalls.entries()) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error('Chrome extension disconnected while executing command'));
+          this.pendingCalls.delete(id);
+        }
+      }
+    });
+  }
+
+  private handleExtensionEvent(event: string, payload: Record<string, unknown>): void {
+    const tabId = typeof payload.tabId === 'number' ? payload.tabId : undefined;
+    if (event === 'cdp' && tabId !== undefined) {
+      this.engine.onCdpEvent(tabId, String(payload.method ?? ''), (payload.params as Record<string, unknown>) ?? {});
+      return;
+    }
+    if (event === 'tab.detached' && tabId !== undefined) {
+      this.engine.onTabDetached(tabId);
+      return;
+    }
+    if (event === 'tab.removed' && tabId !== undefined) {
+      this.engine.clearTabState(tabId);
+      this.tabStateStore.delete(tabId);
+      this.tabTouchTimes.delete(tabId);
+      for (const c of this.clients.values()) {
+        c.ownedTabIds.delete(tabId);
+        c.borrowedTabIds.delete(tabId);
+        if (c.currentTabId === tabId) c.currentTabId = undefined;
+      }
+      return;
+    }
+    if (event === 'tab.adopted' && tabId !== undefined) {
+      const sourceTabId = typeof payload.sourceTabId === 'number' ? payload.sourceTabId : undefined;
+      this.tabTouchTimes.set(tabId, { ownership: 'owned', lastUsedAt: Date.now() });
+      if (sourceTabId !== undefined) {
+        for (const c of this.clients.values()) {
+          if (c.ownedTabIds.has(sourceTabId)) {
+            c.ownedTabIds.add(tabId);
+          }
+        }
+      }
+    }
+  }
+
+  private sendToExtension(msg: DaemonToExtMessage): void {
+    if (this.extSocket && this.extSocket.readyState === 1) {
+      this.extSocket.send(JSON.stringify(msg));
+    }
+  }
+
+  private waitForExtension(timeoutMs = 35_000): Promise<void> {
+    if (this.isConnected()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.extWaiters = this.extWaiters.filter((w) => w.timer !== timer);
+        reject(
+          new Error(
+            't3Browse Chrome extension is not connected. Make sure Chrome is open and the unpacked extension (dist/extension) is loaded in chrome://extensions.',
+          ),
+        );
+      }, timeoutMs);
+      this.extWaiters.push({ resolve, reject, timer });
+    });
+  }
+
+  public async call<T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs = 30_000): Promise<T> {
+    await this.waitForExtension(35_000);
+    if (!this.isConnected()) {
+      throw new Error('Chrome extension is not connected.');
+    }
+    const id = crypto.randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingCalls.delete(id);
+        reject(new Error(`Extension command "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingCalls.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+
+      this.sendToExtension({
+        type: 'request',
+        id,
+        method: method as DaemonToExtMessage extends { method: infer M } ? M : never,
+        params,
+      });
+    });
+  }
+
+  // ── Client & Idle Lifecycle Sweeper ──────────────────────────────────────
+
+  private getClient(clientId?: string): ClientSession {
+    const id = clientId?.trim() || 'default';
+    let session = this.clients.get(id);
+    if (!session) {
+      session = {
+        clientId: id,
+        ownedTabIds: new Set(),
+        borrowedTabIds: new Set(),
+        tasks: new Set(),
+        lastSeenAt: Date.now(),
+      };
+      this.clients.set(id, session);
+    }
+    if (session.disconnectTimer) {
+      clearTimeout(session.disconnectTimer);
+      session.disconnectTimer = undefined;
+    }
+    session.lastSeenAt = Date.now();
+    this.lastActivityAt = Date.now();
+    return session;
+  }
+
+  private touchTab(tabId: number, ownership?: 'owned' | 'borrowed', keepOpen?: boolean): void {
+    const prev = this.tabTouchTimes.get(tabId);
+    this.tabTouchTimes.set(tabId, {
+      ownership: ownership ?? prev?.ownership ?? 'borrowed',
+      lastUsedAt: Date.now(),
+      keepOpen: keepOpen ?? prev?.keepOpen,
+    });
+    this.lastActivityAt = Date.now();
+  }
+
+  public handleClientDisconnect(clientId: string): void {
+    const session = this.clients.get(clientId);
+    if (!session) return;
+
+    // Immediately detach borrowed user tabs (leaving them completely open!)
+    const borrowed = Array.from(session.borrowedTabIds);
+    if (borrowed.length > 0 && this.isConnected()) {
+      void this.call('tabs.release', { tabIds: borrowed }).catch(() => undefined);
+    }
+    session.borrowedTabIds.clear();
+
+    // Close agent-owned tabs after short grace period unless marked keepOpen
+    const owned = Array.from(session.ownedTabIds);
+    if (owned.length === 0) {
+      this.clients.delete(clientId);
+      return;
+    }
+
+    session.disconnectTimer = setTimeout(() => {
+      const toClose = owned.filter((id) => !this.tabTouchTimes.get(id)?.keepOpen);
+      if (toClose.length > 0 && this.isConnected()) {
+        void this.call('tabs.finishTask', { tabIds: toClose, includeKeepOpen: false }).catch(() => undefined);
+      }
+      this.clients.delete(clientId);
+    }, this.clientExitGraceMs);
+  }
+
+  private startSweeper(): void {
+    const intervalMs = Math.max(2000, Math.min(15_000, Math.floor(this.borrowedIdleDetachMs / 3)));
+    this.sweepInterval = setInterval(() => {
+      void this.runSweep();
+    }, intervalMs);
+    this.sweepInterval.unref();
+  }
+
+  private async runSweep(): Promise<void> {
+    if (!this.isConnected()) {
+      if (this.daemonIdleShutdownMs > 0 && Date.now() - this.lastActivityAt > this.daemonIdleShutdownMs) {
+        void this.stop();
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const borrowedToDetach: number[] = [];
+    const ownedToClose: number[] = [];
+
+    for (const [tabId, meta] of this.tabTouchTimes.entries()) {
+      const idle = now - meta.lastUsedAt;
+      if (meta.ownership === 'borrowed' && this.borrowedIdleDetachMs > 0 && idle > this.borrowedIdleDetachMs) {
+        borrowedToDetach.push(tabId);
+      } else if (meta.ownership === 'owned' && !meta.keepOpen && this.ownedIdleTtlMs > 0 && idle > this.ownedIdleTtlMs) {
+        ownedToClose.push(tabId);
+      }
+    }
+
+    if (borrowedToDetach.length > 0) {
+      for (const id of borrowedToDetach) {
+        await this.call('debugger.detach', { tabId: id }).catch(() => undefined);
+        this.tabTouchTimes.delete(id);
+      }
+    }
+
+    if (ownedToClose.length > 0) {
+      await this.call('tabs.close', { tabIds: ownedToClose }).catch(() => undefined);
+      for (const id of ownedToClose) {
+        this.tabTouchTimes.delete(id);
+      }
+    }
+
+    if (
+      this.daemonIdleShutdownMs > 0 &&
+      this.tabTouchTimes.size === 0 &&
+      now - this.lastActivityAt > this.daemonIdleShutdownMs
+    ) {
+      void this.stop();
+    }
+  }
+
+  // ── High-Level Tool Handlers ─────────────────────────────────────────────
+
+  public async handleTabs(input: TabsToolInput): Promise<ToolResult> {
+    const client = this.getClient(input.clientId);
+
+    switch (input.action) {
+      case 'list': {
+        const tabs = await this.call<ChromeTabInfo[]>('tabs.list');
+        return { text: this.engine.formatTabList(tabs, input.query), data: tabs };
+      }
+
+      case 'open': {
+        const url = input.url ? normalizeNavigateUrl(input.url) : 'about:blank';
+        if (isRestrictedChromeUrl(url)) {
+          throw new Error(
+            `Cannot automate restricted Chrome internal page (${url}). Open a normal http(s) URL instead.`,
+          );
+        }
+        const task = input.task?.trim() || 'Agent';
+        const info = await this.call<ChromeTabInfo>('tabs.open', {
+          url,
+          task,
+          color: input.color,
+          focus: input.focus ?? false,
+          collapsed: input.collapsed ?? false,
+          keepOpen: input.keepOpen ?? false,
+        });
+        client.currentTabId = info.tabId;
+        client.ownedTabIds.add(info.tabId);
+        client.tasks.add(task);
+        this.touchTab(info.tabId, 'owned', input.keepOpen ?? false);
+
+        if (url !== 'about:blank') {
+          await this.engine.waitForLoadState(info.tabId, 'domcontentloaded', 3000, true).catch(() => undefined);
+        }
+
+        let text = `Opened owned tab #${info.tabId} in tab group "${info.groupTitle ?? task}" (${compactDisplayUrl(info.url)})`;
+        if (input.view && input.view !== 'none' && url !== 'about:blank') {
+          const viewOpts: ViewToolInput =
+            input.view === 'interactive'
+              ? { mode: 'snapshot', interactiveOnly: true, maxChars: input.maxChars }
+              : { mode: input.view, maxChars: input.maxChars };
+          const viewRes = await this.engine.view(info.tabId, viewOpts);
+          if (viewRes.text) text += `\n\n${viewRes.text}`;
+        }
+
+        return {
+          text,
+          tabId: info.tabId,
+          data: info,
+        };
+      }
+
+      case 'use': {
+        const tabs = await this.call<ChromeTabInfo[]>('tabs.list');
+        const match = findBestMatchingTab(tabs, {
+          tabId: input.tabId,
+          url: input.url,
+          title: input.title,
+          active: input.active,
+        });
+
+        if (!match) {
+          if (input.openIfMissing && input.url) {
+            return await this.handleTabs({
+              ...input,
+              action: 'open',
+              task: input.task || 'Agent',
+            });
+          }
+          const available = this.engine.formatTabList(tabs.slice(0, 15));
+          throw new Error(
+            `No open Chrome tab matched ${JSON.stringify({ url: input.url, title: input.title, active: input.active, tabId: input.tabId })}.\nPass openIfMissing: true to open it in a task tab group, or pick one of these open tabs:\n${available}`,
+          );
+        }
+
+        const attached = await this.call<ChromeTabInfo>('tabs.attachUser', {
+          tabId: match.tab.tabId,
+          task: input.task,
+          focus: input.focus ?? false,
+        });
+
+        client.currentTabId = attached.tabId;
+        if (attached.ownership === 'owned') {
+          client.ownedTabIds.add(attached.tabId);
+          this.touchTab(attached.tabId, 'owned', attached.keepOpen);
+        } else {
+          client.borrowedTabIds.add(attached.tabId);
+          this.touchTab(attached.tabId, 'borrowed');
+        }
+
+        const groupNote = attached.groupTitle ? ` (kept in your group "${attached.groupTitle}")` : ' (kept in place, not regrouped)';
+        let text = `Attached to existing tab #${attached.tabId} [${match.reason}]${groupNote}: ${attached.title || '(untitled)'} — ${compactDisplayUrl(attached.url)}`;
+        if (input.view && input.view !== 'none') {
+          const viewOpts: ViewToolInput =
+            input.view === 'interactive'
+              ? { mode: 'snapshot', interactiveOnly: true, maxChars: input.maxChars }
+              : { mode: input.view, maxChars: input.maxChars };
+          const viewRes = await this.engine.view(attached.tabId, viewOpts);
+          if (viewRes.text) text += `\n\n${viewRes.text}`;
+        }
+
+        return {
+          text,
+          tabId: attached.tabId,
+          data: attached,
+        };
+      }
+
+      case 'close': {
+        if (input.task && input.tabId === undefined) {
+          return await this.handleTabs({ ...input, action: 'finish' });
+        }
+        const targetId = input.tabId ?? client.currentTabId;
+        if (targetId === undefined) throw new Error('close requires tabId (no active tab selected)');
+        const res = await this.call<{ closed: number[]; detached: number[] }>('tabs.close', {
+          tabIds: [targetId],
+          forceCloseUserTab: input.forceCloseUserTab ?? false,
+        });
+        client.ownedTabIds.delete(targetId);
+        client.borrowedTabIds.delete(targetId);
+        if (client.currentTabId === targetId) client.currentTabId = undefined;
+        this.tabTouchTimes.delete(targetId);
+
+        if (res.closed.length > 0) {
+          return { text: `Closed agent tab #${res.closed.join(', #')}`, data: res };
+        }
+        return {
+          text: `Detached from your existing tab #${res.detached.join(', #')} (left open untouched).`,
+          data: res,
+        };
+      }
+
+      case 'release': {
+        const targetIds = input.tabId !== undefined
+          ? [input.tabId]
+          : client.currentTabId !== undefined
+            ? [client.currentTabId]
+            : Array.from(client.borrowedTabIds);
+        if (targetIds.length === 0) return { text: 'No borrowed tabs to release.' };
+        const res = await this.call<{ released: number[] }>('tabs.release', { tabIds: targetIds });
+        for (const id of targetIds) {
+          client.borrowedTabIds.delete(id);
+          if (client.currentTabId === id) client.currentTabId = undefined;
+          this.tabTouchTimes.delete(id);
+        }
+        return { text: `Released tab(s) #${res.released.join(', #')} (left open untouched).`, data: res };
+      }
+
+      case 'finish': {
+        const task = input.task?.trim();
+        const tabIds = !task
+          ? [...client.ownedTabIds, ...client.borrowedTabIds]
+          : undefined;
+        const res = await this.call<{ closedOwned: number[]; detachedBorrowed: number[] }>('tabs.finishTask', {
+          task,
+          tabIds,
+          includeKeepOpen: false,
+        });
+        for (const id of res.closedOwned) {
+          client.ownedTabIds.delete(id);
+          this.tabTouchTimes.delete(id);
+          if (client.currentTabId === id) client.currentTabId = undefined;
+        }
+        for (const id of res.detachedBorrowed) {
+          client.borrowedTabIds.delete(id);
+          this.tabTouchTimes.delete(id);
+          if (client.currentTabId === id) client.currentTabId = undefined;
+        }
+        if (task) client.tasks.delete(task);
+        const parts: string[] = [];
+        if (res.closedOwned.length > 0) parts.push(`closed ${res.closedOwned.length} owned tab(s) & removed empty group`);
+        if (res.detachedBorrowed.length > 0) parts.push(`detached ${res.detachedBorrowed.length} borrowed user tab(s) (left open)`);
+        return {
+          text: parts.length ? `Finished${task ? ` "${task}"` : ''}: ${parts.join('; ')}.` : 'Nothing open to clean up.',
+          data: res,
+        };
+      }
+
+      case 'group': {
+        const task = input.task?.trim();
+        if (!task) throw new Error('group action requires `task` (the current tab group title)');
+        const res = await this.call<{ groupId: number; title: string; color: string; collapsed: boolean }>(
+          'tabs.groupUpdate',
+          {
+            task,
+            newTitle: input.newTitle,
+            color: input.color,
+            collapsed: input.collapsed,
+          },
+        );
+        if (input.newTitle && input.newTitle.trim() && client.tasks.has(task)) {
+          client.tasks.delete(task);
+          client.tasks.add(input.newTitle.trim());
+        }
+        return {
+          text: `Updated group "${res.title}" (color=${res.color}, collapsed=${res.collapsed})`,
+          data: res,
+        };
+      }
+
+      default:
+        throw new Error(`Unknown tabs action: ${String(input.action)}`);
+    }
+  }
+
+  private resolveTabForClient(explicitTabId: number | undefined, client: ClientSession): number {
+    const id = explicitTabId ?? client.currentTabId;
+    if (id === undefined) {
+      throw new Error(
+        'No tab selected. Call `tabs({ action: "open", url, task: "..." })` to open a grouped agent tab, or `tabs({ action: "use", url: "..." })` / `tabs({ action: "use", active: true })` to hop into an existing tab.',
+      );
+    }
+    client.currentTabId = id;
+    this.touchTab(id);
+    return id;
+  }
+
+  public async handleView(input: ViewToolInput): Promise<ToolResult> {
+    const client = this.getClient(input.clientId);
+    const tabId = this.resolveTabForClient(input.tabId, client);
+    return await this.engine.view(tabId, input);
+  }
+
+  public async handleAct(input: ActToolInput): Promise<ToolResult> {
+    const client = this.getClient(input.clientId);
+    const tabId = this.resolveTabForClient(input.tabId, client);
+
+    const steps: ActStep[] =
+      Array.isArray(input.steps) && input.steps.length > 0
+        ? input.steps
+        : input.action
+          ? [input as ActStep]
+          : [];
+
+    if (steps.length === 0) {
+      throw new Error('Provide either `action` (single step) or `steps: [...]` (batch).');
+    }
+
+    const defaultReturnView = steps.every((s) => s.action === 'eval' || s.action === 'wait') ? 'none' : 'diff';
+    return await this.engine.act(tabId, steps, input.returnView ?? defaultReturnView);
+  }
+
+  public async handleRun(input: RunToolInput): Promise<ToolResult> {
+    const client = this.getClient(input.clientId);
+    return await executeRunScript(
+      input.code,
+      {
+        tabId: input.tabId,
+        clientId: client.clientId,
+        engine: this.engine,
+        handleTabs: (t) => this.handleTabs(t),
+        getCurrentTabId: () => client.currentTabId,
+        setCurrentTabId: (id) => {
+          client.currentTabId = id;
+          this.touchTab(id);
+        },
+        tabStateStore: this.tabStateStore,
+      },
+      input.timeoutMs ?? 60_000,
+    );
+  }
+
+  public async handleManage(input: ManageToolInput): Promise<ToolResult> {
+    const client = this.getClient(input.clientId);
+    if (input.action === 'status') {
+      const extStatus: ExtensionStatus = this.isConnected()
+        ? await this.call<ExtensionStatus>('status').catch(() => ({
+            connected: false,
+            attachedTabIds: [],
+            ownedTabIds: [],
+            borrowedTabIds: [],
+            taskGroups: [],
+          }))
+        : {
+            connected: false,
+            attachedTabIds: [],
+            ownedTabIds: [],
+            borrowedTabIds: [],
+            taskGroups: [],
+          };
+
+      const lines = [
+        `t3Browse daemon v${APP_VERSION} on 127.0.0.1:${this.port}`,
+        `Extension: ${extStatus.connected ? `connected (${extStatus.extensionId ?? this.extInfo.extensionId})` : 'NOT CONNECTED (open Chrome with dist/extension loaded)'}`,
+        `Active tabs: ${extStatus.ownedTabIds.length} owned, ${extStatus.borrowedTabIds.length} borrowed, ${extStatus.attachedTabIds.length} debugger-attached`,
+      ];
+      if (extStatus.taskGroups.length > 0) {
+        lines.push(
+          'Task groups: ' +
+            extStatus.taskGroups.map((g) => `"${g.task}" (${g.tabIds.length})`).join(', '),
+        );
+      }
+      return { text: lines.join('\n'), data: { daemonPort: this.port, daemonVersion: APP_VERSION, extension: extStatus } };
+    }
+
+    const tabId = this.resolveTabForClient(input.tabId, client);
+    return await this.engine.manageTab(tabId, input);
+  }
+
+  // ── Localhost HTTP Router ────────────────────────────────────────────────
+
+  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+    // Reject browser cross-site requests to the HTTP API
+    if (req.headers.origin) {
+      this.sendJson(res, 403, { error: 'Browser cross-origin requests are rejected' });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/health') {
+      this.sendJson(res, 200, {
+        ok: true,
+        version: APP_VERSION,
+        pid: process.pid,
+        port: this.port,
+        extensionConnected: this.isConnected(),
+      });
+      return;
+    }
+
+    // All non-health endpoints require Bearer token
+    const auth = String(req.headers.authorization ?? '');
+    const provided = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!timingSafeEqualStr(provided, this.token)) {
+      this.sendJson(res, 401, { error: 'Unauthorized' });
+      return;
+    }
+
+    try {
+      const body = req.method === 'POST' ? await readJsonBody(req) : {};
+
+      if (req.method === 'POST' && url.pathname === '/tool/tabs') {
+        this.sendJson(res, 200, await this.handleTabs(body as unknown as TabsToolInput));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/tool/view') {
+        this.sendJson(res, 200, await this.handleView(body as unknown as ViewToolInput));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/tool/act') {
+        this.sendJson(res, 200, await this.handleAct(body as unknown as ActToolInput));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/tool/run') {
+        this.sendJson(res, 200, await this.handleRun(body as unknown as RunToolInput));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/tool/manage') {
+        this.sendJson(res, 200, await this.handleManage(body as unknown as ManageToolInput));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/client/disconnect') {
+        const clientId = String((body as Record<string, unknown>).clientId ?? '');
+        if (clientId) this.handleClientDisconnect(clientId);
+        this.sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/shutdown') {
+        this.sendJson(res, 200, { ok: true });
+        setTimeout(() => void this.stop(), 50);
+        return;
+      }
+
+      this.sendJson(res, 404, { error: `Unknown endpoint: ${url.pathname}` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.sendJson(res, 500, { error: message });
+    }
+  }
+
+  private sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+    const json = JSON.stringify(payload);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(json),
+    });
+    res.end(json);
+  }
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > 20 * 1024 * 1024) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw) as Record<string, unknown>);
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}

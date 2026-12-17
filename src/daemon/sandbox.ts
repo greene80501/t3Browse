@@ -1,0 +1,279 @@
+import vm from 'node:vm';
+import type { ActStep, ManageToolInput, TabsToolInput, ToolResult, ViewToolInput } from '../shared/protocol.js';
+import type { BrowserEngine } from './browser-engine.js';
+
+export type TargetArg =
+  | string
+  | { ref?: string; selector?: string; label?: string; text?: string; role?: string; x?: number; y?: number };
+
+export interface SandboxTabsApi {
+  list(query?: string): Promise<ToolResult>;
+  open(opts: {
+    url?: string;
+    task?: string;
+    color?: TabsToolInput['color'];
+    focus?: boolean;
+    collapsed?: boolean;
+    keepOpen?: boolean;
+    view?: TabsToolInput['view'];
+    maxChars?: number;
+  }): Promise<ToolResult>;
+  use(opts: {
+    url?: string;
+    title?: string;
+    tabId?: number;
+    active?: boolean;
+    openIfMissing?: boolean;
+    task?: string;
+    focus?: boolean;
+    view?: TabsToolInput['view'];
+    maxChars?: number;
+  }): Promise<ToolResult>;
+  close(tabId?: number): Promise<ToolResult>;
+  release(tabId?: number): Promise<ToolResult>;
+  finish(task?: string): Promise<ToolResult>;
+  group(opts: { task: string; newTitle?: string; color?: TabsToolInput['color']; collapsed?: boolean }): Promise<ToolResult>;
+}
+
+export interface RunSandboxContext {
+  tabId?: number;
+  clientId?: string;
+  engine: BrowserEngine;
+  handleTabs: (input: TabsToolInput) => Promise<ToolResult>;
+  getCurrentTabId: () => number | undefined;
+  setCurrentTabId: (id: number) => void;
+  tabStateStore: Map<number, Record<string, unknown>>;
+}
+
+/**
+ * Executes an agent-supplied JS snippet in a lightweight VM sandbox with a concise,
+ * Playwright-inspired async `page` and `tabs` API so multi-step flows complete in 1 LLM turn.
+ */
+export async function executeRunScript(
+  code: string,
+  ctx: RunSandboxContext,
+  timeoutMs = 60_000,
+): Promise<ToolResult> {
+  let activeTabId = ctx.tabId ?? ctx.getCurrentTabId();
+  let lastImage: ToolResult['image'] | undefined;
+  const logs: string[] = [];
+
+  const requireTab = (): number => {
+    if (activeTabId === undefined) {
+      throw new Error(
+        'No active tab selected in this run. Call `await tabs.open({ url, task })` or `await tabs.use({ url })` first.',
+      );
+    }
+    return activeTabId;
+  };
+
+  const getTabState = (): Record<string, unknown> => {
+    const id = requireTab();
+    let s = ctx.tabStateStore.get(id);
+    if (!s) {
+      s = {};
+      ctx.tabStateStore.set(id, s);
+    }
+    return s;
+  };
+
+  const doStep = async (step: ActStep): Promise<string> => {
+    const res = await ctx.engine.act(requireTab(), [step], 'none');
+    return res.text;
+  };
+
+  const page = {
+    get tabId() {
+      return activeTabId;
+    },
+    setTab(id: number) {
+      activeTabId = id;
+      ctx.setCurrentTabId(id);
+    },
+    goto: (url: string, waitUntil?: ActStep['waitUntil']) => doStep({ action: 'goto', url, waitUntil }),
+    back: () => doStep({ action: 'back' }),
+    forward: () => doStep({ action: 'forward' }),
+    reload: () => doStep({ action: 'reload' }),
+    click: (target: TargetArg) => doStep({ action: 'click', ...normalizeTarget(target) }),
+    clickText: (text: string, role?: string) => doStep({ action: 'click', text, role }),
+    dblclick: (target: TargetArg) => doStep({ action: 'dblclick', ...normalizeTarget(target) }),
+    rightclick: (target: TargetArg) => doStep({ action: 'rightclick', ...normalizeTarget(target) }),
+    hover: (target: TargetArg) => doStep({ action: 'hover', ...normalizeTarget(target) }),
+    fill: (target: TargetArg, value: string, opts?: { submit?: boolean; clear?: boolean }) =>
+      doStep({ action: 'fill', ...normalizeTarget(target), value, submit: opts?.submit, clear: opts?.clear }),
+    fillLabel: (label: string, value: string, opts?: { submit?: boolean; clear?: boolean }) =>
+      doStep({ action: 'fill', label, value, submit: opts?.submit, clear: opts?.clear }),
+    type: (text: string, opts?: { target?: TargetArg; delayMs?: number; submit?: boolean; clear?: boolean }) =>
+      doStep({ action: 'type', ...(opts?.target ? normalizeTarget(opts.target) : {}), text, delayMs: opts?.delayMs, submit: opts?.submit, clear: opts?.clear }),
+    press: (key: string) => doStep({ action: 'press', key }),
+    select: (target: TargetArg, value: string) =>
+      doStep({ action: 'select', ...normalizeTarget(target), value }),
+    selectLabel: (label: string, value: string) => doStep({ action: 'select', label, value }),
+    check: (target: TargetArg) => doStep({ action: 'check', ...normalizeTarget(target) }),
+    uncheck: (target: TargetArg) => doStep({ action: 'uncheck', ...normalizeTarget(target) }),
+    scroll: (opts: { direction?: ActStep['direction']; deltaY?: number; deltaX?: number; target?: TargetArg } = { direction: 'down' }) =>
+      doStep({ action: 'scroll', direction: opts.direction, deltaY: opts.deltaY, deltaX: opts.deltaX, ...(opts.target ? normalizeTarget(opts.target) : {}) }),
+    wait: (opts: number | { ms?: number; selector?: string; text?: string; url?: string; timeoutMs?: number }) =>
+      doStep(typeof opts === 'number' ? { action: 'wait', ms: opts } : { action: 'wait', ...opts }),
+    upload: (target: TargetArg, files: string[]) =>
+      doStep({ action: 'upload', ...normalizeTarget(target), files }),
+    dialog: (accept = true, promptText?: string) => doStep({ action: 'dialog', accept, promptText }),
+    eval: async <T = unknown>(expression: string, mainWorld = false): Promise<T> =>
+      ctx.engine.evalInTab<T>(requireTab(), expression, { mainWorld }),
+    outline: async () => (await ctx.engine.view(requireTab(), { mode: 'outline' })).text,
+    snapshot: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'snapshot' })).text,
+    diff: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'diff' })).text,
+    text: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'text' })).text,
+    readPageText: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'text' })).text,
+    markdown: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'markdown' })).text,
+    readMarkdown: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'markdown' })).text,
+    html: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'html' })).text,
+    readSectionHtml: async (section: string, opts?: Omit<ViewToolInput, 'mode' | 'tabId' | 'section'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, section, mode: 'html' })).text,
+    readSection: async (
+      section: string,
+      mode: 'text' | 'markdown' | 'html' | 'snapshot' | 'tables' | 'links' = 'text',
+      opts?: Omit<ViewToolInput, 'mode' | 'tabId' | 'section'>,
+    ) => (await ctx.engine.view(requireTab(), { ...opts, section, mode })).text,
+    tables: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'tables' })).text,
+    readTables: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'tables' })).text,
+    links: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'links' })).text,
+    readLinks: async (find?: string, opts?: Omit<ViewToolInput, 'mode' | 'tabId' | 'find'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, find, mode: 'links' })).text,
+    find: async (query: string, opts?: Omit<ViewToolInput, 'mode' | 'tabId' | 'find'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, find: query, mode: 'find' })).text,
+    screenshot: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) => {
+      const res = await ctx.engine.view(requireTab(), { ...opts, mode: 'screenshot' });
+      if (res.image) lastImage = res.image;
+      return res.text;
+    },
+    pdf: async (opts?: { savePath?: string }) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'pdf' })).text,
+    console: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'console' })).text,
+    network: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
+      (await ctx.engine.view(requireTab(), { ...opts, mode: 'network' })).text,
+    resize: async (width: number, height: number, opts?: { mobile?: boolean; windowResize?: boolean }) =>
+      (await ctx.engine.manageTab(requireTab(), { action: 'resize', width, height, ...opts })).text,
+    emulate: async (opts: Omit<ManageToolInput, 'action' | 'tabId'>) =>
+      (await ctx.engine.manageTab(requireTab(), { action: 'emulate', ...opts })).text,
+    resetEmulation: async () =>
+      (await ctx.engine.manageTab(requireTab(), { action: 'reset_emulation' })).text,
+    captureStart: async (opts?: { console?: boolean; network?: boolean }) =>
+      (await ctx.engine.manageTab(requireTab(), { action: 'capture_start', ...opts })).text,
+    captureStop: async (opts?: { console?: boolean; network?: boolean }) =>
+      (await ctx.engine.manageTab(requireTab(), { action: 'capture_stop', ...opts })).text,
+    url: () => ctx.engine.evalInTab<string>(requireTab(), 'location.href'),
+    title: () => ctx.engine.evalInTab<string>(requireTab(), 'document.title'),
+    get state() {
+      return getTabState();
+    },
+  };
+
+  const tabs: SandboxTabsApi = {
+    list: (query) => ctx.handleTabs({ action: 'list', query, clientId: ctx.clientId }),
+    open: async (opts) => {
+      const res = await ctx.handleTabs({ action: 'open', ...opts, clientId: ctx.clientId });
+      if (res.tabId !== undefined) {
+        activeTabId = res.tabId;
+        ctx.setCurrentTabId(res.tabId);
+      }
+      return res;
+    },
+    use: async (opts) => {
+      const res = await ctx.handleTabs({ action: 'use', ...opts, clientId: ctx.clientId });
+      if (res.tabId !== undefined) {
+        activeTabId = res.tabId;
+        ctx.setCurrentTabId(res.tabId);
+      }
+      return res;
+    },
+    close: (tabId) => ctx.handleTabs({ action: 'close', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
+    release: (tabId) => ctx.handleTabs({ action: 'release', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
+    finish: (task) => ctx.handleTabs({ action: 'finish', task, clientId: ctx.clientId }),
+    group: (opts) => ctx.handleTabs({ action: 'group', ...opts, clientId: ctx.clientId }),
+  };
+
+  const sandbox = vm.createContext({
+    page,
+    tabs,
+    sleep: (ms: number) => new Promise((r) => setTimeout(r, Math.min(ms, 30_000))),
+    console: {
+      log: (...args: unknown[]) => logs.push(args.map(formatVal).join(' ')),
+      warn: (...args: unknown[]) => logs.push('[warn] ' + args.map(formatVal).join(' ')),
+      error: (...args: unknown[]) => logs.push('[error] ' + args.map(formatVal).join(' ')),
+    },
+    URL,
+    URLSearchParams,
+    JSON,
+    Math,
+    Date,
+    RegExp,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    Error,
+  });
+
+  const wrapped = `(async () => {\n${code}\n})()`;
+  const script = new vm.Script(wrapped, { filename: 't3browse-run.js' });
+  const promise = script.runInContext(sandbox, { timeout: Math.min(timeoutMs, 10_000) }) as Promise<unknown>;
+
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  let result: unknown;
+  try {
+    result = await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timeoutTimer = setTimeout(() => reject(new Error(`Script timed out after ${timeoutMs}ms`)), timeoutMs);
+        timeoutTimer.unref();
+      }),
+    ]);
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+  }
+
+  const parts: string[] = [];
+  if (activeTabId !== undefined) parts.push(`[tab #${activeTabId}]`);
+  if (logs.length > 0) parts.push(logs.join('\n'));
+  if (result !== undefined) parts.push(formatVal(result));
+  if (parts.length <= 1 && !lastImage) parts.push('(completed)');
+
+  const text = parts.join('\n');
+  return {
+    text: text.length > 20_000 ? text.slice(0, 20_000) + '\n…[truncated]' : text,
+    tabId: activeTabId,
+    image: lastImage,
+  };
+}
+
+function normalizeTarget(
+  target: TargetArg,
+): { ref?: string; selector?: string; label?: string; text?: string; role?: string; x?: number; y?: number } {
+  if (typeof target === 'string') {
+    if (/^e\d+$/.test(target.trim())) return { ref: target.trim() };
+    return { selector: target };
+  }
+  return target;
+}
+
+function formatVal(v: unknown): string {
+  if (typeof v === 'string') return v;
+  try {
+    return JSON.stringify(v, null, 2);
+  } catch {
+    return String(v);
+  }
+}
