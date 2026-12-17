@@ -1,11 +1,14 @@
 export { T3BrowseDaemon } from './daemon/server.js';
-export { BrowserEngine } from './daemon/browser-engine.js';
+export { BrowserEngine, formatNetworkBodyDigest } from './daemon/browser-engine.js';
 export {
   ensureDaemonRunning,
   isDaemonCurrent,
   readDiskBuildHash,
 } from './daemon/lifecycle.js';
 export {
+  buildCleanHtmlExpression,
+  buildExtractStructuredExpression,
+  buildExtractTextExpression,
   buildScrollExpression,
   buildSnapshotExpression,
   computeSnapshotDiff,

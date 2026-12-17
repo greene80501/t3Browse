@@ -228,6 +228,66 @@ const SHARED_DOM_HELPERS = `
     return false;
   };
 
+  const isSensitiveInput = (el) => {
+    if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
+    const t = (el.getAttribute('type') || '').toLowerCase();
+    if (el.tagName === 'INPUT' && t === 'password') return true;
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    if (/password|one-time-code|cc-(number|csc|exp)/.test(ac)) return true;
+    const nm = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '')).toLowerCase();
+    return /(passwd|password|secret|otp|token|card.?num|cardnumber|cvc|cvv|csc|ccnum|private.?key|api.?key|csrf|xsrf)/.test(nm);
+  };
+
+  const isSensitiveMeta = (el) => {
+    if (!el || el.tagName !== 'META') return false;
+    const nm = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('property') || '')).toLowerCase();
+    return /(csrf|xsrf|token|secret|api.?key)/.test(nm);
+  };
+
+  const paginateText = (full, offset, maxChars, scanCapped, scanCapLimit, snapChar, isFiltered) => {
+    const total = full.length;
+    if (offset > 0 && offset >= total) {
+      const capNote = scanCapped ? ' [scan capped at ' + scanCapLimit + ' chars]' : '';
+      return {
+        slice: '(offset ' + offset + ' >= totalChars ' + total + '; nothing remaining)' + capNote,
+        totalChars: total,
+        offset,
+        nextOffset: null,
+        hasMore: false,
+        scanTruncated: Boolean(scanCapped),
+        paginated: true,
+      };
+    }
+    let end = Math.min(total, offset + maxChars);
+    if (end < total && snapChar) {
+      const lookbackStart = Math.max(offset + Math.floor(maxChars * 0.7), end - 140);
+      const snapIdx = full.lastIndexOf(snapChar, end);
+      if (snapIdx > lookbackStart) {
+        end = snapIdx + 1;
+      }
+    }
+    const hasMore = end < total;
+    const slice = full.slice(offset, end);
+    const paginated = offset > 0 || hasMore || scanCapped;
+    let footer = '';
+    if (paginated) {
+      const parts = ['chars ' + offset + '-' + end + ' / ' + total + (scanCapped && !isFiltered ? '+' : '')];
+      if (hasMore) parts.push('nextOffset: ' + end);
+      else parts.push('end');
+      if (scanCapped) parts.push('scan capped at ' + scanCapLimit + ' chars');
+      footer = '\\n\\n[' + parts.join(' | ') + ']';
+    }
+    return {
+      slice: slice + footer,
+      totalChars: total,
+      offset,
+      nextOffset: hasMore ? end : null,
+      hasMore,
+      scanTruncated: Boolean(scanCapped),
+      paginated,
+    };
+  };
+
   const findDeepSelector = (sel, doc = document) => {
     const direct = doc.querySelector(sel);
     if (direct) return direct;
@@ -479,16 +539,6 @@ export function buildSnapshotExpression(opts: SnapshotOptions): string {
 
     const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
     const LANDMARK_TAGS = new Set(['MAIN', 'NAV', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'DIALOG', 'SECTION', 'ARTICLE']);
-
-    const isSensitiveInput = (el) => {
-      if (el.tagName !== 'INPUT') return false;
-      const t = (el.getAttribute('type') || '').toLowerCase();
-      if (t === 'password') return true;
-      const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-      if (/password|one-time-code|cc-(number|csc|exp)/.test(ac)) return true;
-      const nm = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '')).toLowerCase();
-      return /(passwd|password|secret|otp|token|card.?num|cardnumber|cvc|cvv|csc|ccnum)/.test(nm);
-    };
 
     const formatInteractive = (el, ref) => {
       const tag = el.tagName.toLowerCase();
@@ -1375,19 +1425,25 @@ export function buildScrollExpression(opts: {
 
 /**
  * Clean readable text extractor that strips <nav>, <footer>, <aside>, <select> option dumps,
- * and hidden elements (unless explicitly targeted via selector/section).
+ * and hidden elements (unless explicitly targeted via selector/section). Supports chunk pagination via `offset`.
  */
 export function buildExtractTextExpression(opts: {
   selector?: string;
   section?: string;
   find?: string;
+  offset?: number;
   maxChars?: number;
 }): string {
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  const maxChars = Math.max(200, Math.min(opts.maxChars ?? 12000, 100000));
+  const scanCap = opts.find ? 400_000 : Math.min(Math.max(offset + maxChars + 4000, 120_000), 400_000);
   const payload = JSON.stringify({
     selector: opts.selector ?? null,
     section: opts.section ?? null,
     find: opts.find ?? null,
-    maxChars: Math.max(500, Math.min(opts.maxChars ?? 12000, 100000)),
+    offset,
+    maxChars,
+    scanCap,
   });
 
   return `(() => {
@@ -1411,16 +1467,16 @@ export function buildExtractTextExpression(opts: {
     const STRIP_CHROME = new Set(['NAV', 'FOOTER', 'ASIDE', 'SELECT', 'OPTION', 'DATALIST']);
     const chunks = [];
     let len = 0;
-    let truncated = false;
+    let scanCapped = false;
 
     const walkText = (node) => {
-      if (!node || truncated) return;
+      if (!node || scanCapped) return;
       if (node.nodeType === 3) {
         const t = node.textContent?.replace(/\\s+/g, ' ').trim();
         if (t) {
-          if (len + t.length + 1 > cfg.maxChars) {
-            chunks.push(t.slice(0, Math.max(0, cfg.maxChars - len)));
-            truncated = true;
+          if (len + t.length + 1 > cfg.scanCap) {
+            chunks.push(t.slice(0, Math.max(0, cfg.scanCap - len)));
+            scanCapped = true;
             return;
           }
           chunks.push(t);
@@ -1439,7 +1495,7 @@ export function buildExtractTextExpression(opts: {
       const isBlock = BLOCK_TAGS.has(el.tagName);
       if (isBlock && chunks.length > 0 && chunks[chunks.length - 1] !== '\\n') chunks.push('\\n');
       for (const ch of el.childNodes) {
-        if (truncated) break;
+        if (scanCapped) break;
         walkText(ch);
       }
       if (isBlock && chunks.length > 0 && chunks[chunks.length - 1] !== '\\n') chunks.push('\\n');
@@ -1454,29 +1510,41 @@ export function buildExtractTextExpression(opts: {
       body = paras.length ? paras.join('\\n\\n') : '(no text matching ' + JSON.stringify(cfg.find) + ')';
     }
 
-    const text = truncated ? body + '\\n…[truncated at ' + cfg.maxChars + ' chars]' : body;
+    const page = paginateText(body, cfg.offset, cfg.maxChars, scanCapped, cfg.scanCap, '\\n', Boolean(cfg.find));
     return {
       ok: true,
       url: location.href,
       title: document.title,
-      truncated,
-      text: '# ' + clean(document.title || '(untitled)', 120) + ' — ' + compactPageUrl(location.href, 96) + '\\n\\n' + text,
+      truncated: page.hasMore || page.scanTruncated,
+      totalChars: page.totalChars,
+      offset: page.offset,
+      nextOffset: page.nextOffset,
+      hasMore: page.hasMore,
+      scanTruncated: page.scanTruncated,
+      text: '# ' + clean(document.title || '(untitled)', 120) + ' — ' + compactPageUrl(location.href, 96) + '\\n\\n' + page.slice,
     };
   })()`;
 }
 
 /**
  * Converts a page or chosen section into clean, token-dense Markdown (headings, lists, code, links, tables).
+ * Supports chunk pagination via `offset`.
  */
 export function buildExtractMarkdownExpression(opts: {
   selector?: string;
   section?: string;
+  offset?: number;
   maxChars?: number;
 }): string {
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  const maxChars = Math.max(200, Math.min(opts.maxChars ?? 12000, 100000));
+  const scanCap = Math.min(Math.max(offset + maxChars + 4000, 120_000), 400_000);
   const payload = JSON.stringify({
     selector: opts.selector ?? null,
     section: opts.section ?? null,
-    maxChars: Math.max(500, Math.min(opts.maxChars ?? 12000, 100000)),
+    offset,
+    maxChars,
+    scanCap,
   });
 
   return `(() => {
@@ -1499,13 +1567,13 @@ export function buildExtractMarkdownExpression(opts: {
     const STRIP = new Set(['NAV', 'FOOTER', 'ASIDE', 'SELECT', 'OPTION', 'DATALIST']);
     const out = [];
     let len = 0;
-    let truncated = false;
+    let scanCapped = false;
 
     const emit = (s) => {
-      if (!s || truncated) return;
-      if (len + s.length > cfg.maxChars) {
-        out.push(s.slice(0, Math.max(0, cfg.maxChars - len)));
-        truncated = true;
+      if (!s || scanCapped) return;
+      if (len + s.length > cfg.scanCap) {
+        out.push(s.slice(0, Math.max(0, cfg.scanCap - len)));
+        scanCapped = true;
         return;
       }
       out.push(s);
@@ -1558,7 +1626,7 @@ export function buildExtractMarkdownExpression(opts: {
     };
 
     const walkMd = (node) => {
-      if (!node || truncated) return;
+      if (!node || scanCapped) return;
       if (node.nodeType !== 1) return;
       const el = node;
       if (!isVisible(el)) return;
@@ -1602,37 +1670,48 @@ export function buildExtractMarkdownExpression(opts: {
         return;
       }
       for (const c of el.children) {
-        if (truncated) break;
+        if (scanCapped) break;
         walkMd(c);
       }
     };
 
     walkMd(root);
     const body = out.join('').replace(/\\n{3,}/g, '\\n\\n').trim();
+    const page = paginateText(body, cfg.offset, cfg.maxChars, scanCapped, cfg.scanCap, '\\n', false);
     return {
       ok: true,
       url: location.href,
       title: document.title,
-      truncated,
-      text: '# ' + clean(document.title || '(untitled)', 120) + ' — ' + compactPageUrl(location.href, 96) + '\\n\\n' + body + (truncated ? '\\n\\n…[truncated at ' + cfg.maxChars + ' chars]' : ''),
+      truncated: page.hasMore || page.scanTruncated,
+      totalChars: page.totalChars,
+      offset: page.offset,
+      nextOffset: page.nextOffset,
+      hasMore: page.hasMore,
+      scanTruncated: page.scanTruncated,
+      text: '# ' + clean(document.title || '(untitled)', 120) + ' — ' + compactPageUrl(location.href, 96) + '\\n\\n' + page.slice,
     };
   })()`;
 }
 
 /**
  * Extracts clean stripped semantic HTML (or raw HTML if rawHtml: true) for a chosen section or selector.
+ * Supports chunk pagination via `offset` and masks sensitive input values.
  */
 export function buildCleanHtmlExpression(opts: {
   selector?: string;
   section?: string;
   rawHtml?: boolean;
+  offset?: number;
   maxChars?: number;
 }): string {
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  const maxChars = Math.max(200, Math.min(opts.maxChars ?? 12000, 100000));
   const payload = JSON.stringify({
     selector: opts.selector ?? null,
     section: opts.section ?? null,
     rawHtml: Boolean(opts.rawHtml),
-    maxChars: Math.max(500, Math.min(opts.maxChars ?? 12000, 100000)),
+    offset,
+    maxChars,
   });
 
   return `(() => {
@@ -1649,12 +1728,33 @@ export function buildCleanHtmlExpression(opts: {
       root = document.querySelector('main, [role="main"]') || document.body || document.documentElement;
     }
 
+    const maskSensitiveInClone = (node) => {
+      if (!node || node.nodeType !== 1) return;
+      if (isSensitiveInput(node)) {
+        if (node.tagName === 'TEXTAREA') {
+          if (node.textContent || node.value) node.textContent = '••••';
+        } else if (node.getAttribute('value') || node.value) {
+          node.setAttribute('value', '••••');
+        }
+      } else if (isSensitiveMeta(node) && node.getAttribute('content')) {
+        node.setAttribute('content', '••••');
+      }
+      for (const ch of node.children) maskSensitiveInClone(ch);
+    };
+
     if (cfg.rawHtml) {
-      const raw = root.outerHTML || '';
-      const truncated = raw.length > cfg.maxChars;
+      const rawClone = root.cloneNode(true);
+      maskSensitiveInClone(rawClone);
+      const raw = rawClone.outerHTML || '';
+      const page = paginateText(raw, cfg.offset, cfg.maxChars, false, raw.length, '>', false);
       return {
         ok: true,
-        text: truncated ? raw.slice(0, cfg.maxChars) + '\\n<!-- truncated -->' : raw,
+        truncated: page.hasMore,
+        totalChars: page.totalChars,
+        offset: page.offset,
+        nextOffset: page.nextOffset,
+        hasMore: page.hasMore,
+        text: page.slice,
       };
     }
 
@@ -1662,9 +1762,16 @@ export function buildCleanHtmlExpression(opts: {
     const clone = root.cloneNode(true);
     const cleanAttrs = (el) => {
       if (!el || el.nodeType !== 1 || !el.attributes) return;
+      const sensitive = isSensitiveInput(el);
+      const sensitiveMeta = isSensitiveMeta(el);
+      if (sensitive && el.tagName === 'TEXTAREA' && (el.textContent || el.value)) {
+        el.textContent = '••••';
+      }
       for (const attr of Array.from(el.attributes)) {
         if (!KEEP_ATTRS.has(attr.name)) el.removeAttribute(attr.name);
         else if (attr.name === 'href') el.setAttribute('href', compactHref(attr.value, 64));
+        else if (attr.name === 'value' && sensitive && attr.value) el.setAttribute('value', '••••');
+        else if (attr.name === 'content' && sensitiveMeta && attr.value) el.setAttribute('content', '••••');
       }
     };
     const prune = (node) => {
@@ -1686,12 +1793,415 @@ export function buildCleanHtmlExpression(opts: {
     };
     prune(clone);
     const cleaned = (clone.outerHTML || '').replace(/>\\s+</g, '><').replace(/\\s{2,}/g, ' ').trim();
-    const truncated = cleaned.length > cfg.maxChars;
+    const page = paginateText(cleaned, cfg.offset, cfg.maxChars, false, cleaned.length, '>', false);
     return {
       ok: true,
-      text: truncated ? cleaned.slice(0, cfg.maxChars) + '\\n<!-- truncated -->' : cleaned,
+      truncated: page.hasMore,
+      totalChars: page.totalChars,
+      offset: page.offset,
+      nextOffset: page.nextOffset,
+      hasMore: page.hasMore,
+      text: page.slice,
     };
   })()`;
+}
+
+/**
+ * Structured JSON DOM extractor (`view mode:"extract"`).
+ * Supports flat field maps (`{ title: "h1", link: "a@href" }`), array shorthands (`{ tags: [".tag"] }`),
+ * and repeated list descriptors (`{ rows: { selector: "tbody tr", limit: 25, fields: { name: "td:nth-child(1)" } } }`).
+ */
+export function buildExtractStructuredExpression(opts: {
+  schema: Record<string, unknown>;
+  selector?: string;
+  section?: string;
+  limit?: number;
+  maxChars?: number;
+}): string {
+  const payload = JSON.stringify({
+    schema: opts.schema,
+    selector: opts.selector ?? null,
+    section: opts.section ?? null,
+    defaultLimit: Math.max(1, Math.min(opts.limit ?? 50, 200)),
+    maxChars: Math.max(500, Math.min(opts.maxChars ?? 8000, 100000)),
+  });
+
+  return `(() => {
+    const cfg = ${payload};
+    ${SHARED_DOM_HELPERS}
+    if (
+      cfg.schema &&
+      typeof cfg.schema === 'object' &&
+      !Array.isArray(cfg.schema) &&
+      typeof cfg.schema.type === 'string' &&
+      cfg.schema.properties &&
+      typeof cfg.schema.properties === 'object'
+    ) {
+      return {
+        ok: false,
+        error: 'extract schema must be a CSS selector map like { title: "h1", rows: { selector: "tbody tr", fields: { name: "td:nth-child(1)" } } }, not a JSON Schema { type, properties }.',
+      };
+    }
+
+    let root = null;
+    if (cfg.section) {
+      root = resolveSectionElement(cfg.section);
+      if (!root) return { ok: false, error: 'Section not found: ' + cfg.section };
+    } else if (cfg.selector) {
+      try {
+        root = findDeepSelector(cfg.selector);
+      } catch (err) {
+        return { ok: false, error: 'Invalid selector "' + cfg.selector + '": ' + (err?.message || err) };
+      }
+      if (!root) return { ok: false, error: 'Selector not found: ' + cfg.selector };
+    } else {
+      root = document.querySelector('main, [role="main"]') || document.body || document.documentElement;
+    }
+
+    const errors = [];
+    const parseSelectorSpec = (spec) => {
+      const s = String(spec || '').trim();
+      const atIdx = s.lastIndexOf('@');
+      if (atIdx >= 0 && !s.slice(atIdx).includes(']') && !s.slice(atIdx).includes(' ')) {
+        return { sel: s.slice(0, atIdx).trim(), attr: s.slice(atIdx + 1).trim() };
+      }
+      return { sel: s, attr: null };
+    };
+
+    const readValue = (el, attr) => {
+      if (!el) return null;
+      if (attr) {
+        const low = attr.toLowerCase();
+        if (low === 'content' && isSensitiveMeta(el)) {
+          const raw = el.getAttribute('content');
+          return raw ? '••••' : null;
+        }
+        if (low === 'text') {
+          if (isSensitiveInput(el)) return (el.value || el.textContent) ? '••••' : '';
+          return clean(el.innerText || el.textContent || '', 300) || null;
+        }
+        if (low === 'value') {
+          if (isSensitiveInput(el)) return (el.value || el.getAttribute('value') || el.textContent) ? '••••' : '';
+          return clean(el.value ?? el.getAttribute('value') ?? '', 300);
+        }
+        const raw = el.getAttribute(attr);
+        if (raw === null) return null;
+        if (low === 'href' || low === 'src') {
+          try { return new URL(raw, location.href).href; } catch { return raw; }
+        }
+        return clean(raw, 300);
+      }
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        if (isSensitiveInput(el)) return (el.value || el.textContent) ? '••••' : '';
+        return clean(el.value ?? '', 300);
+      }
+      return clean(el.innerText || el.textContent || '', 300) || null;
+    };
+
+    const queryOneScoped = (base, sel, fieldPath) => {
+      if (!sel || sel === ':scope' || sel === '.') return base;
+      try {
+        const direct = base.querySelector(sel);
+        if (direct) return direct;
+      } catch {
+        if (errors.length < 10) errors.push(fieldPath + ': invalid selector "' + sel + '"');
+        return null;
+      }
+      const stack = [base];
+      let guard = 0;
+      while (stack.length && guard++ < 4000) {
+        const cur = stack.pop();
+        if (!cur) continue;
+        if (cur.shadowRoot) {
+          try {
+            const hit = cur.shadowRoot.querySelector(sel);
+            if (hit) return hit;
+          } catch {}
+          for (const c of cur.shadowRoot.children) stack.push(c);
+        }
+        for (const c of cur.children) stack.push(c);
+      }
+      return null;
+    };
+
+    const queryManyScoped = (base, sel, limit, fieldPath) => {
+      if (!sel || sel === ':scope' || sel === '.') return [base];
+      const results = [];
+      try {
+        for (const el of base.querySelectorAll(sel)) {
+          results.push(el);
+          if (results.length >= limit) return results;
+        }
+      } catch {
+        if (errors.length < 10) errors.push(fieldPath + ': invalid selector "' + sel + '"');
+        return [];
+      }
+      if (results.length > 0) return results;
+      const stack = [base];
+      let guard = 0;
+      while (stack.length && results.length < limit && guard++ < 4000) {
+        const cur = stack.pop();
+        if (!cur) continue;
+        if (cur.shadowRoot) {
+          try {
+            for (const el of cur.shadowRoot.querySelectorAll(sel)) {
+              results.push(el);
+              if (results.length >= limit) return results;
+            }
+          } catch {}
+          for (const c of cur.shadowRoot.children) stack.push(c);
+        }
+        for (const c of cur.children) stack.push(c);
+      }
+      return results;
+    };
+
+    const evalNode = (base, spec, fieldPath, depth = 0) => {
+      if (depth > 4 || spec === null || spec === undefined) return null;
+      if (typeof spec === 'string') {
+        const { sel, attr } = parseSelectorSpec(spec);
+        return readValue(queryOneScoped(base, sel, fieldPath), attr);
+      }
+      if (Array.isArray(spec)) {
+        if (spec.length === 0) return [];
+        const first = spec[0];
+        if (typeof first === 'string') {
+          const { sel, attr } = parseSelectorSpec(first);
+          return queryManyScoped(base, sel, cfg.defaultLimit, fieldPath)
+            .map((el) => readValue(el, attr))
+            .filter((v) => v !== null && v !== '');
+        }
+        return [];
+      }
+      if (typeof spec === 'object') {
+        if (typeof spec.selector === 'string' && spec.fields && typeof spec.fields === 'object') {
+          const lim = Math.max(1, Math.min(Number(spec.limit) || cfg.defaultLimit, 200));
+          const items = queryManyScoped(base, spec.selector, lim, fieldPath);
+          if (spec.all === false) {
+            const first = items[0];
+            if (!first) return null;
+            const obj = {};
+            for (const [k, v] of Object.entries(spec.fields)) obj[k] = evalNode(first, v, fieldPath + '.' + k, depth + 1);
+            return obj;
+          }
+          const rows = [];
+          for (const item of items) {
+            const obj = {};
+            let hasAny = false;
+            for (const [k, v] of Object.entries(spec.fields)) {
+              const val = evalNode(item, v, fieldPath + '.' + k, depth + 1);
+              obj[k] = val;
+              if (val !== null && val !== '' && !(Array.isArray(val) && val.length === 0)) hasAny = true;
+            }
+            if (hasAny) rows.push(obj);
+          }
+          return rows;
+        }
+        const out = {};
+        for (const [k, v] of Object.entries(spec)) {
+          out[k] = evalNode(base, v, fieldPath ? fieldPath + '.' + k : k, depth + 1);
+        }
+        return out;
+      }
+      return null;
+    };
+
+    let extracted = evalNode(root, cfg.schema, '', 0);
+    if (errors.length > 0 && extracted && typeof extracted === 'object' && !Array.isArray(extracted)) {
+      extracted._errors = errors;
+    }
+
+    let json = JSON.stringify(extracted);
+    let truncated = false;
+    if (json.length > cfg.maxChars) {
+      truncated = true;
+      const trimmedCounts = {};
+      const shrink = () => {
+        if (Array.isArray(extracted) && extracted.length > 1) {
+          extracted.pop();
+          trimmedCounts.items = (trimmedCounts.items || 0) + 1;
+          return true;
+        }
+        if (extracted && typeof extracted === 'object' && !Array.isArray(extracted)) {
+          let largestKey = null;
+          let largestLen = 1;
+          for (const [k, v] of Object.entries(extracted)) {
+            if (Array.isArray(v) && v.length > largestLen) {
+              largestLen = v.length;
+              largestKey = k;
+            }
+          }
+          if (largestKey) {
+            extracted[largestKey].pop();
+            trimmedCounts[largestKey] = (trimmedCounts[largestKey] || 0) + 1;
+            return true;
+          }
+        }
+        return false;
+      };
+      let guard = 0;
+      while (json.length > cfg.maxChars && guard++ < 500 && shrink()) {
+        if (extracted && typeof extracted === 'object' && !Array.isArray(extracted)) {
+          extracted._truncated = trimmedCounts;
+        }
+        json = JSON.stringify(extracted);
+      }
+      if (json.length > cfg.maxChars) {
+        if (Array.isArray(extracted)) {
+          extracted = { items: extracted.slice(0, 1), _truncated: trimmedCounts };
+          json = JSON.stringify(extracted);
+        }
+        if (json.length > cfg.maxChars) {
+          json = JSON.stringify({ _truncated: true, maxChars: cfg.maxChars, preview: json.slice(0, Math.max(100, cfg.maxChars - 80)) });
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      data: extracted,
+      truncated,
+      text: json,
+    };
+  })()`;
+}
+
+/**
+ * Paints temporary high-contrast Set-of-Marks `[e1]`, `[e2]` tags onto visible refs for vision screenshots.
+ * Uses a closed Shadow Root (immune to page CSS) + Top-Layer popover (`popover="manual"`) on viewport shots
+ * so labels render cleanly above `<dialog>.showModal()`, and scales label typography inversely with capture scale.
+ */
+export function buildAnnotateOverlayExpression(opts?: {
+  fullPage?: boolean;
+  scale?: number;
+  maxLabels?: number;
+  clip?: { x: number; y: number; width: number; height: number };
+}): string {
+  const payload = JSON.stringify({
+    fullPage: Boolean(opts?.fullPage),
+    scale: Math.max(0.25, Math.min(opts?.scale ?? 1, 2)),
+    maxLabels: Math.max(1, Math.min(opts?.maxLabels ?? 60, 120)),
+    clip: opts?.clip ?? null,
+  });
+
+  return `(() => {
+    const cfg = ${payload};
+    ${SHARED_DOM_HELPERS}
+    const existing = document.getElementById('__t3b_som_overlay');
+    if (existing) existing.remove();
+
+    const store = globalThis.__t3bRefs;
+    if (!store || store.size === 0) return { count: 0, legend: [] };
+
+    const useDocCoords = Boolean(cfg.fullPage || cfg.clip);
+    const host = document.createElement('div');
+    host.id = '__t3b_som_overlay';
+    host.setAttribute('aria-hidden', 'true');
+
+    let usedTopLayer = false;
+    if (!useDocCoords && typeof host.showPopover === 'function') {
+      try {
+        host.setAttribute('popover', 'manual');
+        host.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;pointer-events:none;overflow:hidden;';
+        usedTopLayer = true;
+      } catch {
+        usedTopLayer = false;
+      }
+    }
+    if (!usedTopLayer) {
+      host.style.cssText = useDocCoords
+        ? 'position:absolute;top:0;left:0;width:' + Math.max(document.documentElement.scrollWidth, innerWidth) + 'px;height:' + Math.max(document.documentElement.scrollHeight, innerHeight) + 'px;margin:0;padding:0;border:0;background:transparent;pointer-events:none;z-index:2147483647;overflow:visible;'
+        : 'position:fixed;inset:0;margin:0;padding:0;border:0;background:transparent;pointer-events:none;z-index:2147483647;overflow:hidden;';
+    }
+
+    const fontSize = Math.min(24, Math.max(10, Math.ceil(11 / cfg.scale)));
+    const lineH = Math.ceil(fontSize * 1.35);
+    const padX = Math.max(4, Math.ceil(4 / cfg.scale));
+    const borderW = Math.max(1.5, Math.min(3, 1.5 / cfg.scale));
+
+    const shadow = host.attachShadow ? host.attachShadow({ mode: 'closed' }) : host;
+    const styleEl = document.createElement('style');
+    styleEl.textContent =
+      '*{box-sizing:border-box;pointer-events:none;}' +
+      '.b{position:absolute;border:' + borderW + 'px solid #2563eb;border-radius:3px;background:rgba(37,99,235,0.06);}' +
+      '.t{position:absolute;left:-1px;background:#111827;color:#fff;font:700 ' + fontSize + 'px/' + lineH + 'px ui-monospace,Consolas,monospace;padding:0 ' + padX + 'px;border-radius:3px;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,0.45);}';
+    shadow.appendChild(styleEl);
+
+    const placed = [];
+    const legend = [];
+    const sx = window.scrollX;
+    const sy = window.scrollY;
+    const minTop = cfg.clip ? cfg.clip.y + lineH + 2 : lineH + 2;
+
+    for (const [ref, el] of store.entries()) {
+      if (placed.length >= cfg.maxLabels) break;
+      if (!el || !el.isConnected) continue;
+      if (!isVisible(el)) continue;
+
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+
+      let offX = 0;
+      let offY = 0;
+      let win = el.ownerDocument?.defaultView;
+      while (win && win !== window && win.frameElement) {
+        const fr = win.frameElement.getBoundingClientRect();
+        offX += fr.left;
+        offY += fr.top;
+        win = win.parent;
+      }
+
+      const vpLeft = r.left + offX;
+      const vpTop = r.top + offY;
+      const docLeft = vpLeft + sx;
+      const docTop = vpTop + sy;
+
+      if (cfg.clip) {
+        if (
+          docLeft + r.width < cfg.clip.x ||
+          docLeft > cfg.clip.x + cfg.clip.width ||
+          docTop + r.height < cfg.clip.y ||
+          docTop > cfg.clip.y + cfg.clip.height
+        ) continue;
+      } else if (!cfg.fullPage) {
+        if (vpLeft + r.width < 0 || vpLeft > innerWidth || vpTop + r.height < 0 || vpTop > innerHeight) continue;
+      }
+
+      const drawLeft = useDocCoords ? docLeft : vpLeft;
+      const drawTop = useDocCoords ? docTop : vpTop;
+      const tooClose = placed.some((p) => Math.abs(p.x - drawLeft) < 16 && Math.abs(p.y - drawTop) < 14);
+      if (tooClose) continue;
+      placed.push({ x: drawLeft, y: drawTop });
+
+      const box = document.createElement('div');
+      box.className = 'b';
+      box.style.left = Math.round(drawLeft) + 'px';
+      box.style.top = Math.round(drawTop) + 'px';
+      box.style.width = Math.round(r.width) + 'px';
+      box.style.height = Math.round(r.height) + 'px';
+
+      const tag = document.createElement('span');
+      tag.className = 't';
+      tag.textContent = ref;
+      tag.style.top = drawTop > minTop ? '-' + (lineH + 2) + 'px' : '0px';
+      box.appendChild(tag);
+      shadow.appendChild(box);
+
+      const role = (el.getAttribute('role') || el.tagName.toLowerCase()).toLowerCase();
+      const nm = clean(getAccessibleName(el), 40);
+      legend.push(ref + ':' + (role === 'a' ? 'link' : role) + (nm ? ' ' + JSON.stringify(nm) : ''));
+    }
+
+    (document.documentElement || document.body).appendChild(host);
+    if (usedTopLayer) {
+      try { host.showPopover(); } catch {}
+    }
+    return { count: placed.length, legend };
+  })()`;
+}
+
+export function buildRemoveAnnotateOverlayExpression(): string {
+  return `(() => { const el = document.getElementById('__t3b_som_overlay'); if (el) el.remove(); return true; })()`;
 }
 
 /**

@@ -81,7 +81,7 @@ Tab commands:
   t3browse tabs finish [--task "<name>"]
 
 Page commands:
-  t3browse view [--tab <id>] [--mode snapshot|diff|outline|text|markdown|html|tables|links|find|screenshot|console|network|pdf] [--section <s>] [--selector <s>] [--find <q>] [--raw-html] [--save <path>]
+  t3browse view [--tab <id>] [--mode snapshot|diff|outline|text|markdown|html|tables|links|find|extract|screenshot|console|network|pdf] [--section <s>] [--selector <s>] [--find <q>] [--offset N] [--annotate] [--schema '<json>'] [--raw-html] [--save <path>]
   t3browse act <action> [target] [value] [--tab <id>] [--label <lbl>] [--role <r>] [--steps '<json>'] [--return diff|snapshot|text|none]
   t3browse run "<code>" [--tab <id>]
   t3browse manage <resize|emulate|reset_emulation|capture_start|capture_stop|status> [--tab <id>] [--width N] [--height N]
@@ -230,7 +230,10 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       scope: strFlag(flags.scope),
       interactiveOnly: boolFlag(flags.interactive) ?? boolFlag(flags.interactiveOnly),
       rawHtml: boolFlag(flags['raw-html']) ?? boolFlag(flags.rawHtml),
+      offset: numFlag(flags.offset),
       maxChars: numFlag(flags['max-chars']) ?? numFlag(flags.maxChars),
+      schema: strFlag(flags.schema) ? JSON.parse(strFlag(flags.schema)!) : undefined,
+      annotate: boolFlag(flags.annotate),
       fullPage: boolFlag(flags['full-page']) ?? boolFlag(flags.fullPage),
       format: strFlag(flags.format),
       quality: numFlag(flags.quality),

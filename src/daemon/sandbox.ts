@@ -152,6 +152,10 @@ export async function executeRunScript(
       (await ctx.engine.view(requireTab(), { ...opts, find, mode: 'links' })).text,
     find: async (query: string, opts?: Omit<ViewToolInput, 'mode' | 'tabId' | 'find'>) =>
       (await ctx.engine.view(requireTab(), { ...opts, find: query, mode: 'find' })).text,
+    extract: async <T = unknown>(
+      schema: Record<string, unknown>,
+      opts?: Omit<ViewToolInput, 'mode' | 'tabId' | 'schema'>,
+    ): Promise<T> => (await ctx.engine.view(requireTab(), { ...opts, schema, mode: 'extract' })).data as T,
     screenshot: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) => {
       const res = await ctx.engine.view(requireTab(), { ...opts, mode: 'screenshot' });
       if (res.image) lastImage = res.image;

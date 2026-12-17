@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import {
+  buildExtractTextExpression,
   buildScrollExpression,
   buildSnapshotExpression,
   computeChromeExtensionId,
   computeSnapshotDiff,
   EXTENSION_MANIFEST_KEY,
+  formatNetworkBodyDigest,
   PINNED_EXTENSION_ID,
 } from '../dist/lib.mjs';
 
@@ -252,4 +254,179 @@ test('buildScrollExpression handles deltaX-only horizontal scrolling without mov
   assert.equal(win.scrollY, 0);
   assert.equal(res.dx, 300);
   assert.equal(res.dy, 0);
+});
+
+test('formatNetworkBodyDigest redacts nested secrets and summarizes large JSON payloads into compact valid JSON', () => {
+  // 1. Short JSON returned verbatim with recursive secret redaction
+  const shortRaw = JSON.stringify({
+    ok: true,
+    user: { name: 'wyatt', api_key: 'sk-1234567890abcdefghijklmnop', nested: { accessToken: 'tok_secret_value' } },
+    note: 'Auth Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc',
+  });
+  const shortOut = formatNetworkBodyDigest(shortRaw, { requestId: 'r1' });
+  const shortParsed = JSON.parse(shortOut);
+  assert.equal(shortParsed.user.name, 'wyatt');
+  assert.equal(shortParsed.user.api_key, '[REDACTED]');
+  assert.equal(shortParsed.user.nested.accessToken, '[REDACTED]');
+  assert.doesNotMatch(shortOut, /sk-1234567890/);
+  assert.doesNotMatch(shortOut, /eyJhbGci/);
+
+  // 2. Large JSON array (150 items) produces compact JSON digest with count, keys, sample, and drill-down hint
+  const bigRows = Array.from({ length: 150 }, (_, i) => ({
+    id: i + 1,
+    model: `quantum-decoder-${i + 1}`,
+    score: 0.9 + i * 0.0001,
+    secret_key: `sk-live-${'x'.repeat(24)}-${i}`,
+  }));
+  const bigRaw = JSON.stringify({ status: 'ok', items: bigRows });
+  const digestOut = formatNetworkBodyDigest(bigRaw, { requestId: 'req-42' });
+  assert.ok(digestOut.length < 1100, `Expected compact digest, got ${digestOut.length} chars`);
+  assert.match(digestOut, /"count":150/);
+  assert.match(digestOut, /"itemKeys":\["id","model","score","secret_key"\]/);
+  assert.match(digestOut, /filter:"req-42"/);
+  assert.doesNotMatch(digestOut, /sk-live-/);
+
+  // 3. Expanded single-request drill-down allows larger body (still redacted)
+  const medRaw = JSON.stringify({ data: Array.from({ length: 15 }, (_, i) => ({ i, name: `item-${i}`, token: 'secret-tok' })) });
+  const expandedOut = formatNetworkBodyDigest(medRaw, { requestId: 'req-42', expanded: true });
+  assert.equal(JSON.parse(expandedOut).data.length, 15);
+  assert.equal(JSON.parse(expandedOut).data[0].token, '[REDACTED]');
+
+  // 4. Drill-down hint explicitly includes includeBodies:true, and non-expanded maxChars cannot bypass 600-char list limit
+  assert.match(digestOut, /filter:"req-42",includeBodies:true/);
+  const listWithBigMax = formatNetworkBodyDigest(bigRaw, { requestId: 'req-42', expanded: false, maxChars: 12000 });
+  assert.match(listWithBigMax, /"count":150/, 'non-expanded view must summarize large JSON even when maxChars is large');
+  assert.ok(listWithBigMax.length < 1100);
+});
+
+test('formatNetworkBodyDigest redacts deep (>=9) secrets, hyphenated keys, and secret value patterns without over-redacting usage counters', () => {
+  const fakeStripe = ['sk', 'live', '51Nabcdefghijklmnopqrstuvwxyz'].join('_');
+  const fakeAws = 'AK' + 'IAIOSFODNN7EXAMPLE';
+  const fakeGh = 'gh' + 'p_1234567890abcdefghijklmnopqrstuv';
+  const fakeSlack = 'xox' + 'b-1234567890-abcdef';
+  const payload = {
+    usage: { prompt_tokens: 12, completion_tokens: 42, total_tokens: 54, hasToken: true },
+    headers: { 'x-api-key': 'raw-key-123', 'access-key': 'acc-456', auth: 'secret-auth' },
+    user: { pwd: 'mypassword', pass: 'pass123', credentials: 'cred-val', otp: 123456, pin: 9876, ssn: '123-45-6789', ccNumber: 4111111111111111 },
+    bareJwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+    stripe: fakeStripe,
+    aws: fakeAws,
+    gh: fakeGh,
+    slack: fakeSlack,
+    deep: { l1: { l2: { l3: { l4: { l5: { l6: { l7: { l8: { l9: { l10: { api_key: 'deep-secret-999', note: fakeAws } } } } } } } } } } },
+  };
+  const out = formatNetworkBodyDigest(JSON.stringify(payload), { requestId: 'sec-1', expanded: true, maxChars: 12000 });
+  const parsed = JSON.parse(out);
+
+  // Usage counters & booleans must NOT be over-redacted
+  assert.equal(parsed.usage.prompt_tokens, 12);
+  assert.equal(parsed.usage.completion_tokens, 42);
+  assert.equal(parsed.usage.total_tokens, 54);
+  assert.equal(parsed.usage.hasToken, true);
+
+  // Hyphenated, abbreviated, and numeric secret keys must be redacted
+  assert.equal(parsed.headers['x-api-key'], '[REDACTED]');
+  assert.equal(parsed.headers['access-key'], '[REDACTED]');
+  assert.equal(parsed.headers.auth, '[REDACTED]');
+  assert.equal(parsed.user.pwd, '[REDACTED]');
+  assert.equal(parsed.user.pass, '[REDACTED]');
+  assert.equal(parsed.user.credentials, '[REDACTED]');
+  assert.equal(parsed.user.otp, '[REDACTED]');
+  assert.equal(parsed.user.pin, '[REDACTED]');
+  assert.equal(parsed.user.ssn, '[REDACTED]');
+  assert.equal(parsed.user.ccNumber, '[REDACTED]');
+
+  // Value patterns & depth >= 9 nested secrets must never leak
+  for (const leak of ['raw-key-123', 'acc-456', 'secret-auth', 'mypassword', '123456', '9876', '4111111111111111', 'eyJhbGci', fakeStripe.slice(0, 12), fakeAws.slice(0, 12), fakeGh.slice(0, 10), fakeSlack.slice(0, 10), 'deep-secret-999']) {
+    assert.ok(!out.includes(leak), `Secret leaked in digest output: ${leak}`);
+  }
+});
+
+test('buildExtractTextExpression pagination is lossless, scans >120K for find, and surfaces 400K scan cap cleanly', () => {
+  const runTextMock = (paragraphs, opts) => {
+    const pNodes = paragraphs.map((text) => ({
+      nodeType: 1,
+      tagName: 'P',
+      hidden: false,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ width: 800, height: 20 }),
+      childNodes: [{ nodeType: 3, textContent: text }],
+      children: [],
+    }));
+    const main = {
+      nodeType: 1,
+      tagName: 'MAIN',
+      hidden: false,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ width: 800, height: 800 }),
+      childNodes: pNodes,
+      children: pNodes,
+    };
+    const win = {
+      innerWidth: 1000,
+      innerHeight: 800,
+      location: { href: 'https://example.com/doc' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', overflow: 'visible' }),
+    };
+    const doc = {
+      title: 'Doc',
+      body: main,
+      documentElement: main,
+      defaultView: win,
+      querySelector: (sel) => (sel.includes('main') ? main : null),
+    };
+    for (const p of pNodes) p.ownerDocument = doc;
+    main.ownerDocument = doc;
+    const ctx = vm.createContext({
+      window: win,
+      document: doc,
+      location: win.location,
+      URL,
+      URLSearchParams,
+      Map,
+      Set,
+      Array,
+      Math,
+      JSON,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+    });
+    return vm.runInContext(buildExtractTextExpression(opts), ctx);
+  };
+
+  // 1. Lossless concatenation across chunks matches unpaginated text exactly
+  const smallParas = Array.from({ length: 18 }, (_, i) => `Line ${String(i + 1).padStart(2, '0')}: ${'alpha beta gamma '.repeat(4)}end-${i + 1}.`);
+  const fullRes = runTextMock(smallParas, { maxChars: 50000 });
+  const stripHeader = (t) => t.replace(/^# [^\n]+\n\n/, '');
+  const stripFooter = (t) => t.replace(/\n\n\[chars [^\]]+\]$/, '');
+  const expectedBody = stripHeader(fullRes.text);
+
+  let assembled = '';
+  let offset = 0;
+  let guard = 0;
+  while (guard++ < 30) {
+    const chunk = runTextMock(smallParas, { offset, maxChars: 400 });
+    assembled += stripFooter(stripHeader(chunk.text));
+    if (!chunk.hasMore) break;
+    assert.ok(chunk.nextOffset > offset);
+    offset = chunk.nextOffset;
+  }
+  assert.equal(assembled, expectedBody, 'Concatenated paginated chunks must be strictly lossless');
+
+  // 2. find scans past 120K chars (up to 400K hard cap)
+  const bigParas = Array.from({ length: 1600 }, (_, i) => `Filler paragraph ${i}: ${'x'.repeat(80)}`);
+  bigParas.push('Needle paragraph beyond 120K: QUANTUM_DECODER_HIT_999');
+  const findRes = runTextMock(bigParas, { find: 'QUANTUM_DECODER_HIT_999', maxChars: 4000 });
+  assert.match(findRes.text, /QUANTUM_DECODER_HIT_999/);
+  assert.equal(findRes.scanTruncated, false);
+
+  // 3. >400K doc hits hard cap: emits scanTruncated:true, footer note, and hasMore:false at end of scanned range
+  const hugeParas = Array.from({ length: 4500 }, (_, i) => `Huge block ${i}: ${'y'.repeat(95)}`);
+  const tail = runTextMock(hugeParas, { offset: 390_000, maxChars: 20_000 });
+  assert.equal(tail.scanTruncated, true);
+  assert.equal(tail.hasMore, false);
+  assert.equal(tail.nextOffset, null);
+  assert.match(tail.text, /scan capped at 400000 chars/);
 });

@@ -156,6 +156,7 @@ export interface ViewToolInput {
     | 'tables'
     | 'links'
     | 'find'
+    | 'extract'
     | 'screenshot'
     | 'console'
     | 'network'
@@ -167,7 +168,10 @@ export interface ViewToolInput {
   scope?: 'auto' | 'main' | 'full';
   interactiveOnly?: boolean;
   rawHtml?: boolean;
+  offset?: number;
   maxChars?: number;
+  schema?: Record<string, unknown>;
+  annotate?: boolean;
   fullPage?: boolean;
   format?: 'jpeg' | 'png' | 'webp';
   quality?: number;

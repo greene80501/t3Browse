@@ -512,6 +512,43 @@ test('daemon enforces security (auth + origin), manages owned groups vs untouche
     assert.match(netRes.json.text, /GET 200/);
     assert.equal(netRes.json.data[0].requestHeaders.Authorization, '[REDACTED]');
 
+    // 7b. Network filter prioritizes exact requestId match over URL substring collisions
+    ext.emitEvent('cdp', {
+      tabId: ownedTabId,
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: '42',
+        type: 'Fetch',
+        request: { method: 'GET', url: 'https://api.stripe.com/v1/target-exact', headers: {} },
+      },
+    });
+    ext.emitEvent('cdp', {
+      tabId: ownedTabId,
+      method: 'Network.responseReceived',
+      params: { requestId: '42', response: { status: 200, statusText: 'OK', mimeType: 'application/json', headers: {} } },
+    });
+    ext.emitEvent('cdp', {
+      tabId: ownedTabId,
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: '999',
+        type: 'Fetch',
+        request: { method: 'GET', url: 'https://api.stripe.com/v1/other/42/details', headers: {} },
+      },
+    });
+    ext.emitEvent('cdp', {
+      tabId: ownedTabId,
+      method: 'Network.responseReceived',
+      params: { requestId: '999', response: { status: 200, statusText: 'OK', mimeType: 'application/json', headers: {} } },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const exactIdRes = await post('/tool/view', { tabId: ownedTabId, mode: 'network', filter: '42', clientId: 'agent-1' });
+    assert.equal(exactIdRes.status, 200);
+    assert.equal(exactIdRes.json.data.length, 1, 'exact requestId match must take precedence over URL substring');
+    assert.equal(exactIdRes.json.data[0].requestId, '42');
+    assert.match(exactIdRes.json.text, /target-exact/);
+    assert.doesNotMatch(exactIdRes.json.text, /other\/42\/details/);
+
     // 8. Code-mode `run` script executes multi-step logic + progressive readers + semantic helpers in 1 call
     const runRes = await post('/tool/run', {
       tabId: ownedTabId,
@@ -639,6 +676,7 @@ test('MCP stdio server supports standard (5 tools), ultra (2 tools), and granula
   assert.ok(granNames.includes('read_tables'));
   assert.ok(granNames.includes('read_links'));
   assert.ok(granNames.includes('find_in_page'));
+  assert.ok(granNames.includes('extract_structured'));
 });
 
 test('daemon health exposes buildHash, auto-wait retries transient states & fails fast on stale refs, and cross-origin OOPiFs skip ad frames while offsetting clicks', async () => {
@@ -933,6 +971,43 @@ test('daemon health exposes buildHash, auto-wait retries transient states & fail
       () => daemon.handleAct({ tabId, steps: [{ action: 'click', ref: 'e9', timeoutMs: 1000 }], returnView: 'none' }),
       /detached/i,
     );
+
+    // 8. Annotated screenshot clears stale OOPiF refFrames on auto-snapshot and guarantees overlay removal on failure!
+    const rt = daemon.engine.getRuntime(tabId);
+    rt.refFrames.set('e99', { sessionId: 'stale-sid', frameId: 'stale-frame', origin: 'https://stale.example' });
+    let overlayAdded = false;
+    let overlayRemoved = false;
+    let failNextShot = true;
+    const prevCdp2 = ext.handleCdp.bind(ext);
+    ext.handleCdp = (tId, method, params) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params.expression || '');
+        if (expr.includes('for (const el of s.values())')) {
+          return { result: { value: 0 } };
+        }
+        if (expr.includes('__t3b_som_overlay') && expr.includes('appendChild')) {
+          overlayAdded = true;
+          return { result: { value: { count: 2, legend: ['e1:button "Buy"'] } } };
+        }
+        if (expr.includes('__t3b_som_overlay') && expr.includes('el.remove()')) {
+          overlayRemoved = true;
+          return { result: { value: true } };
+        }
+      }
+      if (method === 'Page.captureScreenshot' && failNextShot) {
+        failNextShot = false;
+        throw new Error('Synthetic screenshot failure');
+      }
+      return prevCdp2(tId, method, params);
+    };
+    await assert.rejects(
+      () => daemon.handleView({ tabId, mode: 'screenshot', annotate: true }),
+      /Synthetic screenshot failure/,
+    );
+    assert.equal(overlayAdded, true);
+    assert.equal(overlayRemoved, true, 'Set-of-Marks overlay MUST be removed in finally even on screenshot failure');
+    assert.equal(rt.refFrames.has('e99'), false, 'annotate auto-snapshot must clear stale OOPiF refFrames');
+    assert.equal(rt.lastSnapshot?.includes('e1'), true, 'annotate auto-snapshot must update lastSnapshot');
 
     await daemon.handleTabs({ action: 'finish', task: 'Checkout' });
   } finally {

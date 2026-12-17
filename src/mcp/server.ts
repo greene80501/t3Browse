@@ -137,8 +137,8 @@ export async function startMcpServer(
   server.tool(
     'run',
     toolsMode === 'ultra'
-      ? 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readSection,readTables,readLinks,find,snapshot,diff,goto,click,clickText,fill,fillLabel,select,press,scroll,wait,screenshot,pdf,console,network,eval,resize,emulate) & `tabs`.'
-      : 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readTables,readLinks,find,snapshot,diff,clickText,fillLabel,eval,resize) & `tabs` in 1 turn.',
+      ? 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readSection,readTables,readLinks,find,extract,snapshot,diff,goto,click,clickText,fill,fillLabel,select,press,scroll,wait,screenshot,pdf,console,network,eval,resize,emulate) & `tabs`.'
+      : 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readTables,readLinks,find,extract,snapshot,diff,clickText,fillLabel,eval,resize) & `tabs` in 1 turn.',
     {
       tabId: z.number().int().optional(),
       code: z.string(),
@@ -155,8 +155,8 @@ export async function startMcpServer(
     server.tool(
       'view',
       toolsMode === 'granular'
-        ? 'Interactive `snapshot`/`diff`, `screenshot` (ref/selector/section), `console`, `network`, or `pdf`.'
-        : 'Read/inspect: outline (s1,s2…), text, markdown, html (clean; rawHtml:true for raw), tables, links, find (DOM grep+refs), snapshot, diff, screenshot, console, network, pdf.',
+        ? 'Interactive `snapshot`/`diff`, `screenshot` (annotate:true for [eN] tags), `console`, `network` (JSON digest), or `pdf`.'
+        : 'Read/inspect: outline (s1,s2…), text/markdown/html (paginated via offset), tables, links, find, extract (schema:{field:"css[@attr]"}), snapshot, diff, screenshot (annotate:true), console, network (JSON digest), pdf.',
       {
         tabId: z.number().int().optional(),
         mode:
@@ -165,7 +165,7 @@ export async function startMcpServer(
             : z
                 .enum([
                   'snapshot', 'diff', 'outline', 'text', 'markdown', 'html',
-                  'tables', 'links', 'find', 'screenshot', 'console', 'network', 'pdf',
+                  'tables', 'links', 'find', 'extract', 'screenshot', 'console', 'network', 'pdf',
                 ])
                 .optional(),
         section: z.string().optional(),
@@ -175,7 +175,10 @@ export async function startMcpServer(
         scope: z.enum(['auto', 'main', 'full']).optional(),
         interactiveOnly: z.boolean().optional(),
         rawHtml: z.boolean().optional(),
+        offset: z.number().int().nonnegative().optional(),
         maxChars: z.number().int().optional(),
+        schema: z.record(z.unknown()).optional().describe('CSS map {field:"css[@attr]"} or {rows:{selector,fields}} (not JSON Schema)'),
+        annotate: z.boolean().optional(),
         fullPage: z.boolean().optional(),
         format: z.enum(['jpeg', 'png', 'webp']).optional(),
         quality: z.number().int().optional(),
@@ -247,12 +250,13 @@ export async function startMcpServer(
 
     server.tool(
       'read_page_text',
-      'Extract clean readable text from `<main>` or a chosen `section`/`selector` (strips nav/footer/aside/select clutter). Optional `find` paragraph filter.',
+      'Extract clean readable text from `<main>` or a chosen `section`/`selector` (strips nav/footer/aside/select clutter). Supports `offset` pagination & `find` filter.',
       {
         tabId: z.number().int().optional(),
         section: z.string().optional(),
         selector: z.string().optional(),
         find: z.string().optional(),
+        offset: z.number().int().nonnegative().optional(),
         maxChars: z.number().int().optional(),
       },
       async (args) => toMcpContent(await callDaemonTool(binEntryPath, 'view', { ...args, mode: 'text', clientId })),
@@ -260,11 +264,12 @@ export async function startMcpServer(
 
     server.tool(
       'read_page_markdown',
-      'Convert `<main>` or a chosen `section`/`selector` into clean Markdown (headings, lists, code, links, tables).',
+      'Convert `<main>` or a chosen `section`/`selector` into clean Markdown (headings, lists, code, links, tables). Supports `offset` pagination.',
       {
         tabId: z.number().int().optional(),
         section: z.string().optional(),
         selector: z.string().optional(),
+        offset: z.number().int().nonnegative().optional(),
         maxChars: z.number().int().optional(),
       },
       async (args) => toMcpContent(await callDaemonTool(binEntryPath, 'view', { ...args, mode: 'markdown', clientId })),
@@ -272,15 +277,30 @@ export async function startMcpServer(
 
     server.tool(
       'read_section_html',
-      'Extract stripped semantic HTML (classes/styles/SVGs removed) for a chosen `section` or `selector`. Pass `rawHtml:true` for untouched DOM.',
+      'Extract stripped semantic HTML (classes/styles/SVGs removed) for a chosen `section` or `selector`. Pass `rawHtml:true` for untouched DOM; supports `offset`.',
       {
         tabId: z.number().int().optional(),
         section: z.string().optional(),
         selector: z.string().optional(),
         rawHtml: z.boolean().optional(),
+        offset: z.number().int().nonnegative().optional(),
         maxChars: z.number().int().optional(),
       },
       async (args) => toMcpContent(await callDaemonTool(binEntryPath, 'view', { ...args, mode: 'html', clientId })),
+    );
+
+    server.tool(
+      'extract_structured',
+      'Extract structured JSON directly from the DOM using a CSS selector map `schema` (e.g. `{title:"h1",rows:{selector:"tbody tr",fields:{name:"td:nth-child(1)"}}}`).',
+      {
+        tabId: z.number().int().optional(),
+        schema: z.record(z.unknown()).describe('CSS map {field:"css[@attr]"} or {rows:{selector,fields}} (not JSON Schema)'),
+        section: z.string().optional(),
+        selector: z.string().optional(),
+        limit: z.number().int().optional(),
+        maxChars: z.number().int().optional(),
+      },
+      async (args) => toMcpContent(await callDaemonTool(binEntryPath, 'view', { ...args, mode: 'extract', clientId })),
     );
 
     server.tool(

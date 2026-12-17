@@ -10,13 +10,16 @@ import type {
 } from '../shared/protocol.js';
 import { compactDisplayUrl, isRestrictedChromeUrl, normalizeNavigateUrl } from '../shared/url-match.js';
 import {
+  buildAnnotateOverlayExpression,
   buildCleanHtmlExpression,
   buildExtractLinksExpression,
   buildExtractMarkdownExpression,
+  buildExtractStructuredExpression,
   buildExtractTablesExpression,
   buildExtractTextExpression,
   buildFillExpression,
   buildOutlineExpression,
+  buildRemoveAnnotateOverlayExpression,
   buildResolveTargetExpression,
   buildScrollExpression,
   buildSelectExpression,
@@ -90,6 +93,7 @@ interface TabRuntime {
   lastSnapshot?: string;
   lastSnapshotAt?: number;
   lastSnapshotOptions?: SnapshotOptions;
+  refsDirty: boolean;
   consoleEnabled: boolean;
   networkEnabled: boolean;
   pageEnabled: boolean;
@@ -111,6 +115,11 @@ interface TabRuntime {
 }
 
 const SENSITIVE_HEADER_RE = /(authorization|cookie|token|secret|api[-_]?key|passwd|password|session[-_]?id)/i;
+const SENSITIVE_JSON_KEY_RE =
+  /(?:token|secret|password|passwd|pwd|pass|api[-_]?key|access[-_]?key|master[-_]?key|private[-_]?key|jwt|authorization|auth|cookie|credentials?|session[-_]?id|otp|pin|ssn|card[-_]?num|cardnumber|cc[-_]?num(?:ber)?|cvc|cvv|csc)|^key$/i;
+const SENSITIVE_NUMERIC_KEY_RE =
+  /(?:^|[_-])(?:pin|cvv|cvc|csc|otp|ssn)$|card[-_]?num|cardnumber|cc[-_]?num(?:ber)?/i;
+const NON_SECRET_TOKEN_COUNT_RE = /(?:^|[_-])tokens(?:[_-]?count)?$|tokens[_-]?(?:used|count|limit|remaining)$/i;
 const NOISE_IFRAME_URL_RE =
   /^(about:|javascript:|data:|chrome-extension:)|\/\/([^/]*\.)?(doubleclick\.net|googlesyndication\.com|googletagmanager\.com|google-analytics\.com|adservice\.google\.|criteo\.|amazon-adsystem\.com|adsrvr\.org|rubiconproject\.com|pubmatic\.com|taboola\.com|outbrain\.com|hotjar\.com|clarity\.ms|newrelic\.com|sentry\.io|connect\.facebook\.net|demdex\.net|omtrdc\.net)(\/|$)|facebook\.com\/tr(\/|\?|$)/i;
 const MAX_OOPIF_FRAMES = 3;
@@ -176,6 +185,120 @@ function redactHeaders(headers?: Record<string, unknown>): Record<string, string
     out[k] = SENSITIVE_HEADER_RE.test(k) ? '[REDACTED]' : String(v);
   }
   return out;
+}
+
+function redactSecretStrings(s: string): string {
+  return s
+    .replace(
+      /("(?:[a-z0-9_-]*(?:token|secret|password|passwd|pwd|pass|api[-_]?key|access[-_]?key|master[-_]?key|private[-_]?key|jwt|authorization|auth|cookie|credentials?|otp|pin|ssn|card[-_]?num|cardnumber|cc[-_]?num(?:ber)?|cvc|cvv|csc)|key)"\s*:\s*")([^"]+)(")/gi,
+      '$1[REDACTED]$3',
+    )
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]')
+    .replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}\b/g, '[REDACTED]')
+    .replace(/\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b/g, '[REDACTED]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]')
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[\w-]{10,})\b/g,
+      '[REDACTED]',
+    );
+}
+
+function redactJsonValue(val: unknown, depth = 0): unknown {
+  if (depth > 64) return '[depth-limited]';
+  if (val === null || val === undefined) return val;
+  if (typeof val === 'string') return redactSecretStrings(val);
+  if (typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map((item) => redactJsonValue(item, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    const isUsageCounter = NON_SECRET_TOKEN_COUNT_RE.test(k);
+    const isSensitiveKey = !isUsageCounter && SENSITIVE_JSON_KEY_RE.test(k);
+    if (isSensitiveKey && v !== null && v !== undefined && v !== '') {
+      if (typeof v === 'number' || typeof v === 'boolean') {
+        out[k] = SENSITIVE_NUMERIC_KEY_RE.test(k) ? '[REDACTED]' : v;
+      } else {
+        out[k] = '[REDACTED]';
+      }
+    } else {
+      out[k] = redactJsonValue(v, depth + 1);
+    }
+  }
+  return out;
+}
+
+function buildJsonDigest(val: unknown, depth = 0): unknown {
+  if (val === null || val === undefined || typeof val === 'number' || typeof val === 'boolean') return val;
+  if (typeof val === 'string') {
+    return val.length > 100 ? val.slice(0, 97) + '…' : val;
+  }
+  if (Array.isArray(val)) {
+    if (depth >= 3) return `[Array(${val.length})]`;
+    const sample = val.slice(0, 2).map((item) => buildJsonDigest(item, depth + 1));
+    if (val.length <= 2) return sample;
+    const firstObj = val.find((x) => x && typeof x === 'object' && !Array.isArray(x)) as Record<string, unknown> | undefined;
+    const summary: Record<string, unknown> = {
+      _type: 'array',
+      count: val.length,
+    };
+    if (firstObj) summary.itemKeys = Object.keys(firstObj).slice(0, 12);
+    summary.sample = sample;
+    return summary;
+  }
+  if (typeof val === 'object') {
+    const entries = Object.entries(val as Record<string, unknown>);
+    if (depth >= 3) return `{Object(${entries.length} keys)}`;
+    const out: Record<string, unknown> = {};
+    const maxKeys = depth === 0 ? 12 : 8;
+    for (const [k, v] of entries.slice(0, maxKeys)) {
+      out[k] = buildJsonDigest(v, depth + 1);
+    }
+    if (entries.length > maxKeys) {
+      out._moreKeys = entries.slice(maxKeys, maxKeys + 12).map(([k]) => k);
+      if (entries.length > maxKeys + 12) out._totalKeys = entries.length;
+    }
+    return out;
+  }
+  return String(val);
+}
+
+/**
+ * Redacts secrets and formats API response bodies token-efficiently:
+ * - Short bodies (<= 600 chars) are returned verbatim (redacted).
+ * - Larger JSON bodies are summarized into valid compact JSON digests (shape, counts, sample items)
+ *   unless `expanded: true` (e.g., targeted single-request drill-down via `filter: "<requestId>"`).
+ */
+export function formatNetworkBodyDigest(
+  rawBody: string,
+  opts?: { requestId?: string; expanded?: boolean; maxChars?: number },
+): string {
+  const expanded = Boolean(opts?.expanded);
+  // Keep per-body cap at 600 in multi-request listings so maxChars can't blow up 40 bodies at once
+  const fullLimit = expanded ? Math.max(600, Math.min(opts?.maxChars ?? 4000, 16000)) : 600;
+  const trimmed = rawBody.trim();
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const redactedObj = redactJsonValue(parsed);
+      const compactRedacted = JSON.stringify(redactedObj);
+      if (compactRedacted.length <= fullLimit) {
+        return compactRedacted;
+      }
+      const digest = JSON.stringify(buildJsonDigest(redactedObj, 0));
+      const digestCap = expanded ? Math.min(fullLimit, 3500) : 900;
+      const shown = digest.length > digestCap ? digest.slice(0, digestCap) + '…' : digest;
+      const hint = opts?.requestId && !expanded
+        ? ` [digest of ${compactRedacted.length} chars; pass filter:"${opts.requestId}",includeBodies:true for fuller body]`
+        : ` [digest of ${compactRedacted.length} chars]`;
+      return shown + hint;
+    } catch {
+      // Not valid JSON; fall through to text snippet redaction
+    }
+  }
+
+  const redacted = redactSecretStrings(rawBody);
+  const textLimit = expanded ? Math.min(opts?.maxChars ?? 4000, 16000) : 1200;
+  return redacted.length > textLimit ? redacted.slice(0, textLimit) + '…' : redacted;
 }
 
 function modifierBitmask(mods?: string[]): number {
@@ -254,6 +377,7 @@ export class BrowserEngine {
     let rt = this.tabRuntimes.get(tabId);
     if (!rt) {
       rt = {
+        refsDirty: false,
         consoleEnabled: false,
         networkEnabled: false,
         pageEnabled: false,
@@ -1096,6 +1220,7 @@ export class BrowserEngine {
         rt.lastSnapshot = snap.text;
         rt.lastSnapshotAt = Date.now();
         rt.lastSnapshotOptions = effectiveOpts;
+        rt.refsDirty = false;
 
         const { bodyLines: _bodyLines, ...publicSnap } = snap;
         if (mode === 'diff') {
@@ -1149,44 +1274,115 @@ export class BrowserEngine {
       }
 
       if (mode === 'text') {
-        const res = await this.evalInTab<{ ok: boolean; error?: string; text?: string; url?: string; title?: string }>(
+        const res = await this.evalInTab<{
+          ok: boolean;
+          error?: string;
+          text?: string;
+          totalChars?: number;
+          offset?: number;
+          nextOffset?: number | null;
+          hasMore?: boolean;
+          scanTruncated?: boolean;
+        }>(
           tabId,
           buildExtractTextExpression({
             selector: input.selector,
             section: input.section,
             find: input.find ?? input.filter,
+            offset: input.offset,
             maxChars: input.maxChars,
           }),
         );
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract page text');
-        return { text: res.text ?? '', tabId };
+        return {
+          text: res.text ?? '',
+          tabId,
+          data: {
+            totalChars: res.totalChars,
+            offset: res.offset,
+            nextOffset: res.nextOffset,
+            hasMore: res.hasMore,
+            ...(res.scanTruncated ? { scanTruncated: true } : {}),
+          },
+        };
       }
 
       if (mode === 'markdown') {
-        const res = await this.evalInTab<{ ok: boolean; error?: string; text?: string; url?: string; title?: string }>(
+        const res = await this.evalInTab<{
+          ok: boolean;
+          error?: string;
+          text?: string;
+          totalChars?: number;
+          offset?: number;
+          nextOffset?: number | null;
+          hasMore?: boolean;
+          scanTruncated?: boolean;
+        }>(
           tabId,
           buildExtractMarkdownExpression({
             selector: input.selector,
             section: input.section,
+            offset: input.offset,
             maxChars: input.maxChars,
           }),
         );
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract markdown');
-        return { text: res.text ?? '', tabId };
+        return {
+          text: res.text ?? '',
+          tabId,
+          data: {
+            totalChars: res.totalChars,
+            offset: res.offset,
+            nextOffset: res.nextOffset,
+            hasMore: res.hasMore,
+            ...(res.scanTruncated ? { scanTruncated: true } : {}),
+          },
+        };
       }
 
       if (mode === 'html') {
-        const res = await this.evalInTab<{ ok: boolean; error?: string; text?: string }>(
+        const res = await this.evalInTab<{
+          ok: boolean;
+          error?: string;
+          text?: string;
+          totalChars?: number;
+          offset?: number;
+          nextOffset?: number | null;
+          hasMore?: boolean;
+        }>(
           tabId,
           buildCleanHtmlExpression({
             selector: input.selector,
             section: input.section,
             rawHtml: input.rawHtml,
+            offset: input.offset,
             maxChars: input.maxChars,
           }),
         );
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract HTML');
-        return { text: res.text ?? '', tabId };
+        return {
+          text: res.text ?? '',
+          tabId,
+          data: { totalChars: res.totalChars, offset: res.offset, nextOffset: res.nextOffset, hasMore: res.hasMore },
+        };
+      }
+
+      if (mode === 'extract') {
+        if (!input.schema || typeof input.schema !== 'object') {
+          throw new Error('view mode:"extract" requires `schema` (e.g. { title: "h1", rows: { selector: "tbody tr", fields: { name: "td:nth-child(1)" } } })');
+        }
+        const res = await this.evalInTab<{ ok: boolean; error?: string; data?: unknown; text?: string }>(
+          tabId,
+          buildExtractStructuredExpression({
+            schema: input.schema,
+            selector: input.selector,
+            section: input.section,
+            limit: input.limit,
+            maxChars: input.maxChars,
+          }),
+        );
+        if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract structured data');
+        return { text: res.text ?? 'null', tabId, data: res.data };
       }
 
       if (mode === 'tables') {
@@ -1269,7 +1465,16 @@ export class BrowserEngine {
         let items = rt.networkOrder
           .map((id) => rt.networkEntries.get(id)!)
           .filter(Boolean);
-        if (filter) items = items.filter((e) => e.url.toLowerCase().includes(filter) || e.method.toLowerCase().includes(filter));
+        if (filter) {
+          const exactId = items.find((e) => e.requestId.toLowerCase() === filter);
+          items = exactId
+            ? [exactId]
+            : items.filter(
+                (e) =>
+                  e.url.toLowerCase().includes(filter) ||
+                  e.method.toLowerCase().includes(filter),
+              );
+        }
         const sliced = items.slice(-limit);
         if (input.clear) {
           rt.networkEntries.clear();
@@ -1278,9 +1483,11 @@ export class BrowserEngine {
         if (sliced.length === 0) {
           return { text: '(no network requests captured; network capture is now active)', tabId, data: [] };
         }
+        const expandSingle = Boolean(filter && sliced.length === 1);
         const lines: string[] = [];
         for (const e of sliced) {
-          let line = `${e.method} ${e.status ?? (e.failed ? `ERR:${e.failed}` : 'pending')} ${e.resourceType ?? ''} ${e.durationMs ?? '-'}ms ${e.url}`;
+          const idTag = input.includeBodies ? ` [id=${e.requestId}]` : '';
+          let line = `${e.method} ${e.status ?? (e.failed ? `ERR:${e.failed}` : 'pending')} ${e.resourceType ?? ''} ${e.durationMs ?? '-'}ms${idTag} ${e.url}`;
           const isApiPayload =
             e.resourceType === 'Fetch' ||
             e.resourceType === 'XHR' ||
@@ -1299,15 +1506,12 @@ export class BrowserEngine {
                 { requestId: e.requestId },
               );
               if (bodyRes.body && !bodyRes.base64Encoded) {
-                const redacted = bodyRes.body
-                  .replace(
-                    /("(?:[a-z0-9_]*(?:token|secret|password|passwd|api_?key|master_key|private_key|jwt)|key)"\s*:\s*")([^"]+)(")/gi,
-                    '$1[REDACTED]$3',
-                  )
-                  .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]')
-                  .replace(/\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,})/g, '[REDACTED]');
-                const snippet = redacted.length > 1500 ? redacted.slice(0, 1500) + '…' : redacted;
-                line += `\n  body: ${snippet}`;
+                const formatted = formatNetworkBodyDigest(bodyRes.body, {
+                  requestId: e.requestId,
+                  expanded: expandSingle,
+                  maxChars: input.maxChars,
+                });
+                line += `\n  body: ${formatted}`;
               }
             } catch {
               // body may already be evicted by Chrome
@@ -1374,9 +1578,60 @@ export class BrowserEngine {
     };
     if (quality !== undefined) params.quality = quality;
     if (clip) params.clip = clip;
-    if (input.fullPage) params.captureBeyondViewport = true;
+    if (input.fullPage || (clip && (input.ref || input.selector || input.section))) {
+      params.captureBeyondViewport = true;
+    }
 
-    const shot = await this.cdp<{ data: string }>(tabId, 'Page.captureScreenshot', params);
+    let annotateLegend = '';
+    let annotateCount = 0;
+    if (input.annotate) {
+      const rt = this.getRuntime(tabId);
+      // Auto-populate interactive refs via the full snapshot+OOPiF path so refFrames & lastSnapshot stay consistent!
+      const liveRefCount = await this.evalInTab<number>(
+        tabId,
+        `(() => { const s = globalThis.__t3bRefs; if (!s) return 0; let n = 0; for (const el of s.values()) if (el && el.isConnected) n++; return n; })()`,
+      ).catch(() => 0);
+      if (rt.refsDirty || typeof liveRefCount !== 'number' || liveRefCount === 0) {
+        rt.refFrames.clear();
+        const autoOpts: SnapshotOptions = {
+          selector: input.selector,
+          section: input.section,
+          scope: input.scope ?? 'full',
+          interactiveOnly: true,
+          maxChars: 12000,
+        };
+        const rawSnap = await this.evalInTab<SnapshotPayload>(tabId, buildSnapshotExpression(autoOpts)).catch(() => null);
+        if (rawSnap) {
+          const merged = await this.mergeOopifSnapshots(tabId, rawSnap, autoOpts).catch(() => rawSnap);
+          rt.lastSnapshot = merged.text;
+          rt.lastSnapshotAt = Date.now();
+          rt.lastSnapshotOptions = autoOpts;
+          rt.refsDirty = false;
+        }
+      }
+      const overlayRes = await this.evalInTab<{ count: number; legend: string[] }>(
+        tabId,
+        buildAnnotateOverlayExpression({
+          fullPage: input.fullPage,
+          scale: clip?.scale ?? 1,
+          clip: clip ? { x: clip.x, y: clip.y, width: clip.width, height: clip.height } : undefined,
+        }),
+      ).catch(() => ({ count: 0, legend: [] }));
+      annotateCount = overlayRes?.count ?? 0;
+      if (overlayRes?.legend?.length) {
+        const joined = overlayRes.legend.join(' | ');
+        annotateLegend = '\nrefs: ' + (joined.length > 1500 ? joined.slice(0, 1500) + '…' : joined);
+      }
+    }
+
+    let shot: { data: string };
+    try {
+      shot = await this.cdp<{ data: string }>(tabId, 'Page.captureScreenshot', params);
+    } finally {
+      if (input.annotate) {
+        await this.evalInTab(tabId, buildRemoveAnnotateOverlayExpression()).catch(() => undefined);
+      }
+    }
     const mimeType = format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg';
 
     let savedNote = '';
@@ -1388,8 +1643,9 @@ export class BrowserEngine {
     }
 
     const kb = Math.round((shot.data.length * 3) / 4 / 1024);
+    const somNote = input.annotate ? `, ${annotateCount} labeled refs` : '';
     return {
-      text: `Captured ${format.toUpperCase()} screenshot (~${kb} KB)${savedNote}`,
+      text: `Captured ${input.annotate ? 'annotated ' : ''}${format.toUpperCase()} screenshot (~${kb} KB${somNote})${savedNote}${annotateLegend}`,
       tabId,
       image: { mimeType, base64: shot.data },
     };
@@ -1443,6 +1699,7 @@ export class BrowserEngine {
 
     const summaryHeader = stepOutputs.join('\n');
     const rtAfter = this.getRuntime(tabId);
+    rtAfter.refsDirty = true;
 
     if (returnView === 'none' || rtAfter.pendingDialog) {
       return { text: summaryHeader, tabId };
