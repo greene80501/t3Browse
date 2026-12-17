@@ -93,6 +93,17 @@ interface PendingOopifCall {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface NetworkRouteRule {
+  urlPattern: string;
+  cdpPattern: string;
+  block?: boolean;
+  status?: number;
+  body?: string;
+  contentType?: string;
+  headers?: Record<string, string>;
+  hits: number;
+}
+
 interface TabRuntime {
   isolatedWorldId?: number;
   lastSnapshot?: string;
@@ -119,6 +130,7 @@ interface TabRuntime {
   preArmedDialog?: PreArmedDialogHandler;
   dialogListeners: Array<(d: PendingDialog) => void>;
   responseListeners: Array<(entry: NetworkEntry, finished: boolean) => void>;
+  routes: NetworkRouteRule[];
   interceptedDragData?: Record<string, unknown>;
   emulated: boolean;
 }
@@ -342,6 +354,15 @@ function formatBytes(n?: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function matchesWildcardUrl(url: string, pattern: string): boolean {
+  if (!pattern || pattern === '*') return true;
+  if (!pattern.includes('*')) {
+    return url.toLowerCase().includes(pattern.toLowerCase());
+  }
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i').test(url);
+}
+
 function modifierBitmask(mods?: string[]): number {
   let mask = 0;
   for (const m of mods ?? []) {
@@ -491,6 +512,7 @@ export class BrowserEngine {
         inFlightRequests: new Set(),
         dialogListeners: [],
         responseListeners: [],
+        routes: [],
         emulated: false,
       };
       this.tabRuntimes.set(tabId, rt);
@@ -529,6 +551,7 @@ export class BrowserEngine {
       rt.emulated = false;
       rt.pendingDialog = undefined;
       rt.preArmedDialog = undefined;
+      rt.routes = [];
       rt.oopifSessions.clear();
       rt.refFrames.clear();
       rt.refScriptFrames.clear();
@@ -539,7 +562,7 @@ export class BrowserEngine {
   public hasPersistentCdpHold(tabId: number): boolean {
     const rt = this.tabRuntimes.get(tabId);
     if (!rt) return false;
-    return Boolean(rt.consoleEnabled || rt.networkEnabled || rt.emulated || rt.pendingDialog);
+    return Boolean(rt.consoleEnabled || rt.networkEnabled || rt.emulated || rt.pendingDialog || rt.routes.length > 0);
   }
 
   public getIdleCdpTabs(idleMs: number, now = Date.now()): number[] {
@@ -691,6 +714,54 @@ export class BrowserEngine {
 
     if (method === 'Page.javascriptDialogClosed') {
       rt.pendingDialog = undefined;
+      return;
+    }
+
+    if (method === 'Fetch.requestPaused') {
+      const requestId = String(params.requestId ?? '');
+      const req = params.request as { url?: string } | undefined;
+      const reqUrl = String(req?.url ?? '');
+      if (!requestId) return;
+      const rule = rt.routes.find((r) => matchesWildcardUrl(reqUrl, r.urlPattern));
+      if (!rule) {
+        void this.cdp(tabId, 'Fetch.continueRequest', { requestId }).catch(() => undefined);
+        return;
+      }
+      rule.hits++;
+      if (rule.block) {
+        void this.cdp(tabId, 'Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).catch(() => undefined);
+        return;
+      }
+      if (rule.status !== undefined || rule.body !== undefined) {
+        const bodyText = rule.body ?? '';
+        const trimmed = bodyText.trim();
+        const defaultCt =
+          (trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))
+            ? 'application/json; charset=utf-8'
+            : 'text/plain; charset=utf-8';
+        const customEntries = Object.entries(rule.headers ?? {});
+        const hasCustomCt = customEntries.some(([k]) => k.toLowerCase() === 'content-type');
+        const responseHeaders: Array<{ name: string; value: string }> = [];
+        if (rule.contentType) {
+          responseHeaders.push({ name: 'Content-Type', value: rule.contentType });
+          for (const [name, value] of customEntries) {
+            if (name.toLowerCase() !== 'content-type') responseHeaders.push({ name, value });
+          }
+        } else {
+          if (!hasCustomCt) responseHeaders.push({ name: 'Content-Type', value: defaultCt });
+          for (const [name, value] of customEntries) {
+            responseHeaders.push({ name, value });
+          }
+        }
+        void this.cdp(tabId, 'Fetch.fulfillRequest', {
+          requestId,
+          responseCode: rule.status ?? 200,
+          responseHeaders,
+          body: Buffer.from(bodyText, 'utf8').toString('base64'),
+        }).catch(() => undefined);
+        return;
+      }
+      void this.cdp(tabId, 'Fetch.continueRequest', { requestId }).catch(() => undefined);
       return;
     }
 
@@ -3693,6 +3764,36 @@ export class BrowserEngine {
         const sections: string[] = [];
         const data: Record<string, unknown> = {};
 
+        if (storageOp === 'set') {
+          if (!keyTarget) throw new Error('manage storage set requires `key`');
+          const rawVal = input.value ?? '';
+          if (storageType === 'cookies') {
+            const tabUrl = await this.getTabUrl(tabId);
+            if (!tabUrl) throw new Error('Cannot set cookie: unable to determine current tab URL');
+            const cookieRes = await this.cdp<{ success?: boolean }>(tabId, 'Network.setCookie', {
+              name: keyTarget,
+              value: rawVal,
+              url: tabUrl,
+            });
+            if (cookieRes && cookieRes.success === false) {
+              throw new Error(`Browser rejected cookie "${keyTarget}" for ${tabUrl}`);
+            }
+            const safeVal = redactStorageValue(keyTarget, rawVal);
+            return { text: `cookies: set ${keyTarget} = ${safeVal}`, tabId, data: { setCookie: keyTarget } };
+          }
+          const targetStore = storageType === 'sessionStorage' ? 'sessionStorage' : 'localStorage';
+          const setArgs = { storageOp: 'set' as const, storageType: targetStore as 'localStorage' | 'sessionStorage', key: keyTarget, value: rawVal };
+          const setRes = await this.runDomOp<{ ok: boolean; error?: string }>(
+            tabId,
+            'storage',
+            setArgs,
+            () => buildStorageExpression(setArgs),
+          );
+          if (!setRes?.ok) throw new Error(setRes?.error ?? 'Failed to set storage key');
+          const safeVal = redactStorageValue(keyTarget, rawVal);
+          return { text: `${targetStore}: set ${keyTarget} = ${safeVal}`, tabId, data: { [targetStore]: keyTarget } };
+        }
+
         const wantsWebStorage =
           storageType === 'all' || storageType === 'localStorage' || storageType === 'sessionStorage';
         if (wantsWebStorage) {
@@ -3795,6 +3896,69 @@ export class BrowserEngine {
         }
 
         return { text: sections.join('\n\n') || '(no storage data)', tabId, data };
+      }
+
+      if (input.action === 'route') {
+        const routeOp = input.routeOp ?? (input.urlPattern ? 'add' : 'list');
+        const summarizeRoutes = (routes: NetworkRouteRule[]) =>
+          routes.map((r) => ({ urlPattern: r.urlPattern, block: Boolean(r.block), status: r.status, hits: r.hits }));
+
+        if (routeOp === 'list') {
+          if (rt.routes.length === 0) return { text: '(no active request routes)', tabId, data: [] };
+          const text = rt.routes
+            .map((r, i) => {
+              const mode = r.block ? 'BLOCK' : `MOCK ${r.status ?? 200}`;
+              return `${i + 1}. [${mode}] ${r.urlPattern} (hits: ${r.hits})`;
+            })
+            .join('\n');
+          return { text, tabId, data: summarizeRoutes(rt.routes) };
+        }
+
+        if (routeOp === 'clear') {
+          const prevCount = rt.routes.length;
+          const nextRoutes = input.urlPattern
+            ? rt.routes.filter((r) => r.urlPattern !== input.urlPattern)
+            : [];
+          if (nextRoutes.length === 0) {
+            await this.cdp(tabId, 'Fetch.disable').catch(() => undefined);
+          } else {
+            await this.cdp(tabId, 'Fetch.enable', {
+              patterns: nextRoutes.map((r) => ({ urlPattern: r.cdpPattern })),
+            });
+          }
+          rt.routes = nextRoutes;
+          const removed = prevCount - rt.routes.length;
+          return { text: `Cleared ${removed} route(s) (${rt.routes.length} remaining).`, tabId, data: summarizeRoutes(rt.routes) };
+        }
+
+        if (!input.urlPattern) {
+          throw new Error('manage route add requires `urlPattern` (e.g. "/api/users" or "*://ads.*/*")');
+        }
+        if (!input.block && input.status === undefined && input.body === undefined) {
+          throw new Error('manage route add requires either `block: true` or a mock `status`/`body`');
+        }
+        const cdpPattern = input.urlPattern.includes('*') ? input.urlPattern : `*${input.urlPattern}*`;
+        const rule: NetworkRouteRule = {
+          urlPattern: input.urlPattern,
+          cdpPattern,
+          block: Boolean(input.block),
+          status: input.status,
+          body: input.body,
+          contentType: input.contentType,
+          headers: input.headers,
+          hits: 0,
+        };
+        const nextRoutes = [...rt.routes.filter((r) => r.urlPattern !== rule.urlPattern), rule].slice(-20);
+        await this.cdp(tabId, 'Fetch.enable', {
+          patterns: nextRoutes.map((r) => ({ urlPattern: r.cdpPattern })),
+        });
+        rt.routes = nextRoutes;
+        const mode = rule.block ? 'block' : `mock status=${rule.status ?? 200}`;
+        return {
+          text: `Route active [${mode}]: ${rule.urlPattern} (${rt.routes.length} total)`,
+          tabId,
+          data: { urlPattern: rule.urlPattern, block: Boolean(rule.block), status: rule.status, hits: rule.hits },
+        };
       }
 
       throw new Error(`Unsupported manage action for tab: ${String(input.action)}`);

@@ -1806,3 +1806,135 @@ test('Quiet Mode cross-origin iframes run snapshot, text, markdown, fill, select
     await daemon.stop();
   }
 });
+
+test('Push 3 primitives: storage set (localStorage/cookies with redaction) and CDP Fetch route mocking/blocking with Fetch.disable cleanup', async () => {
+  const token = '2'.repeat(64);
+  const daemon = new T3BrowseDaemon({ token, writeStateFile: false, daemonIdleShutdownMs: 0 });
+  const port = await daemon.start(0);
+  const ext = new MockChromeExtension(port, token);
+
+  const fetchCalls = [];
+  const cookieSets = [];
+  const origHandleCdp = ext.handleCdp.bind(ext);
+  ext.handleCdp = (tabId, method, params) => {
+    if (method.startsWith('Fetch.')) {
+      fetchCalls.push({ method, params });
+      return {};
+    }
+    if (method === 'Network.setCookie') {
+      cookieSets.push(params);
+      return { success: true };
+    }
+    if (method === 'Runtime.evaluate' && String(params.expression || '').includes('__t3bRunOp("storage"')) {
+      return { result: { value: { ok: true, origin: 'https://example.com', setLocal: 'feature_flag' } } };
+    }
+    return origHandleCdp(tabId, method, params);
+  };
+
+  try {
+    await ext.connect();
+    const open = await daemon.handleTabs({ action: 'open', url: 'https://example.com/app', task: 'P3' });
+    const tabId = open.tabId;
+
+    // 1. storage set (localStorage + cookie, with secret redaction in confirmation text!)
+    const setLocal = await daemon.handleManage({
+      action: 'storage',
+      tabId,
+      storageOp: 'set',
+      storageType: 'localStorage',
+      key: 'feature_flag',
+      value: 'v2',
+    });
+    assert.match(setLocal.text, /localStorage: set feature_flag = v2/);
+
+    const setCookie = await daemon.handleManage({
+      action: 'storage',
+      tabId,
+      storageOp: 'set',
+      storageType: 'cookies',
+      key: 'auth_token',
+      value: 'super-secret-value-123',
+    });
+    assert.match(setCookie.text, /cookies: set auth_token = \[REDACTED\]/);
+    assert.doesNotMatch(setCookie.text, /super-secret-value-123/);
+    assert.equal(cookieSets.length, 1);
+    assert.equal(cookieSets[0].name, 'auth_token');
+    assert.equal(cookieSets[0].value, 'super-secret-value-123');
+
+    // 2. route add validates required block or mock status/body
+    await assert.rejects(
+      () => daemon.handleManage({ action: 'route', tabId, routeOp: 'add', urlPattern: '/api/empty' }),
+      /block: true.*status.*body/i,
+    );
+
+    // 3. route add (mock + block) enables Fetch.enable and holds CDP open
+    await daemon.handleManage({
+      action: 'route',
+      tabId,
+      routeOp: 'add',
+      urlPattern: '/api/config',
+      status: 200,
+      body: '{"beta":true}',
+      headers: { 'content-type': 'application/vnd.custom+json', 'X-Mock': '1' },
+    });
+    await daemon.handleManage({
+      action: 'route',
+      tabId,
+      routeOp: 'add',
+      urlPattern: '*://tracker.example/*',
+      block: true,
+    });
+    assert.equal(daemon.engine.hasPersistentCdpHold(tabId), true);
+    const enableCall = fetchCalls.filter((c) => c.method === 'Fetch.enable').pop();
+    assert.deepEqual(enableCall.params.patterns, [
+      { urlPattern: '*/api/config*' },
+      { urlPattern: '*://tracker.example/*' },
+    ]);
+
+    // 4. Fetch.requestPaused fulfills mock (with case-insensitive Content-Type dedup), blocks tracker, and continues unmatched URLs cleanly
+    ext.emitEvent('cdp', {
+      tabId,
+      method: 'Fetch.requestPaused',
+      params: { requestId: 'p1', request: { url: 'https://example.com/api/config?v=1' } },
+    });
+    ext.emitEvent('cdp', {
+      tabId,
+      method: 'Fetch.requestPaused',
+      params: { requestId: 'p2', request: { url: 'https://tracker.example/pixel.gif' } },
+    });
+    ext.emitEvent('cdp', {
+      tabId,
+      method: 'Fetch.requestPaused',
+      params: { requestId: 'p3', request: { url: 'https://example.com/static/app.js' } },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const fulfill = fetchCalls.find((c) => c.method === 'Fetch.fulfillRequest' && c.params.requestId === 'p1');
+    assert.ok(fulfill);
+    assert.equal(fulfill.params.responseCode, 200);
+    assert.equal(Buffer.from(fulfill.params.body, 'base64').toString('utf8'), '{"beta":true}');
+    const ctHeaders = fulfill.params.responseHeaders.filter((h) => h.name.toLowerCase() === 'content-type');
+    assert.equal(ctHeaders.length, 1, 'must not emit duplicate Content-Type headers');
+    assert.equal(ctHeaders[0].value, 'application/vnd.custom+json');
+
+    const fail = fetchCalls.find((c) => c.method === 'Fetch.failRequest' && c.params.requestId === 'p2');
+    assert.ok(fail);
+    assert.equal(fail.params.errorReason, 'BlockedByClient');
+
+    const cont = fetchCalls.find((c) => c.method === 'Fetch.continueRequest' && c.params.requestId === 'p3');
+    assert.ok(cont);
+
+    const listed = await daemon.handleManage({ action: 'route', tabId, routeOp: 'list' });
+    assert.match(listed.text, /\[MOCK 200\] \/api\/config \(hits: 1\)/);
+    assert.match(listed.text, /\[BLOCK\] \*:\/\/tracker\.example\/\* \(hits: 1\)/);
+
+    // 4. Clearing all routes calls Fetch.disable and releases persistent CDP hold
+    const cleared = await daemon.handleManage({ action: 'route', tabId, routeOp: 'clear' });
+    assert.match(cleared.text, /Cleared 2 route\(s\)/);
+    assert.ok(fetchCalls.some((c) => c.method === 'Fetch.disable'));
+    assert.equal(daemon.engine.hasPersistentCdpHold(tabId), false);
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});

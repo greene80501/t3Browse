@@ -2304,10 +2304,11 @@ export function runRemoveAnnotateOverlay(): boolean {
 }
 
 export function runStorageOp(cfg: any = {}): Record<string, unknown> {
-  const op = cfg.storageOp === 'clear' ? 'clear' : 'read';
+  const op = cfg.storageOp === 'clear' ? 'clear' : cfg.storageOp === 'set' ? 'set' : 'read';
   const type = cfg.storageType ?? 'all';
   const filter = cfg.filter ? String(cfg.filter).toLowerCase() : null;
   const keyTarget = cfg.key ? String(cfg.key) : null;
+  const valTarget = cfg.value !== undefined ? String(cfg.value) : '';
 
   const readStore = (store: Storage | undefined) => {
     const entries: Array<{ key: string; value: string; length: number }> = [];
@@ -2356,6 +2357,21 @@ export function runStorageOp(cfg: any = {}): Record<string, unknown> {
   };
 
   const out: Record<string, unknown> = { ok: true, origin: location.origin };
+  if (op === 'set') {
+    if (!keyTarget) return { ok: false, error: 'storage set requires `key`' };
+    try {
+      if (type === 'sessionStorage') {
+        window.sessionStorage.setItem(keyTarget, valTarget);
+        out.setSession = keyTarget;
+      } else {
+        window.localStorage.setItem(keyTarget, valTarget);
+        out.setLocal = keyTarget;
+      }
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Failed to write web storage' };
+    }
+    return out;
+  }
   if (op === 'clear') {
     if (type === 'all' || type === 'localStorage') out.clearedLocal = clearStore(window.localStorage);
     if (type === 'all' || type === 'sessionStorage') out.clearedSession = clearStore(window.sessionStorage);

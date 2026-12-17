@@ -143,8 +143,8 @@ export async function startMcpServer(
   server.tool(
     'run',
     toolsMode === 'ultra'
-      ? 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readSection,readTables,readLinks,find,extract,snapshot,diff,goto,click,clickText,fill,fillLabel,select,press,scroll,wait,screenshot,pdf,console,network,eval,resize,emulate) & `tabs`.'
-      : 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readTables,readLinks,find,extract,snapshot,diff,clickText,fillLabel,eval,resize) & `tabs` in 1 turn.',
+      ? 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readSection,readTables,readLinks,find,extract,snapshot,diff,goto,click,clickText,fill,fillLabel,select,press,scroll,wait,screenshot,pdf,console,network,downloads,storage,route,unroute,eval,resize,emulate) & `tabs`.'
+      : 'Async JS with `page` (outline,readPageText,readMarkdown,readSectionHtml,readTables,readLinks,find,extract,snapshot,diff,clickText,fillLabel,storage,route,unroute,eval,resize) & `tabs` in 1 turn.',
     {
       tabId: z.number().int().optional(),
       code: z.string(),
@@ -220,9 +220,9 @@ export async function startMcpServer(
     // 5. manage
     server.tool(
       'manage',
-      'Resize/emulate (mobile,dark,UA,geo,tz), toggle console/network capture, inspect/clear redacted `storage` (localStorage/sessionStorage/cookies), or `status`.',
+      'Resize/emulate (mobile,dark,UA,geo,tz), toggle console/network capture, inspect/set/clear redacted `storage`, mock/block requests via `route`, or `status`.',
       {
-        action: z.enum(['resize', 'emulate', 'reset_emulation', 'capture_start', 'capture_stop', 'storage', 'status']),
+        action: z.enum(['resize', 'emulate', 'reset_emulation', 'capture_start', 'capture_stop', 'storage', 'route', 'status']),
         tabId: z.number().int().optional(),
         width: z.number().int().optional(),
         height: z.number().int().optional(),
@@ -237,10 +237,18 @@ export async function startMcpServer(
         windowResize: z.boolean().optional(),
         console: z.boolean().optional(),
         network: z.boolean().optional(),
-        storageOp: z.enum(['read', 'clear']).optional(),
+        storageOp: z.enum(['read', 'set', 'clear']).optional(),
         storageType: z.enum(['all', 'localStorage', 'sessionStorage', 'cookies']).optional(),
         filter: z.string().optional(),
         key: z.string().optional(),
+        value: z.string().optional(),
+        routeOp: z.enum(['add', 'list', 'clear']).optional(),
+        urlPattern: z.string().optional(),
+        block: z.boolean().optional(),
+        status: z.number().int().optional(),
+        body: z.string().optional(),
+        contentType: z.string().optional(),
+        headers: z.record(z.string()).optional(),
       },
       async (args) => {
         const res = await callDaemonTool(binEntryPath, 'manage', { ...args, clientId });

@@ -205,10 +205,11 @@ export async function executeRunScript(
     downloads: async (opts?: { filter?: string; limit?: number }) =>
       (await ctx.engine.viewDownloads(opts)).text,
     storage: async (opts?: {
-      op?: 'read' | 'clear';
+      op?: 'read' | 'set' | 'clear';
       type?: 'all' | 'localStorage' | 'sessionStorage' | 'cookies';
       filter?: string;
       key?: string;
+      value?: string;
     }) =>
       (
         await ctx.engine.manageTab(requireTab(), {
@@ -217,6 +218,30 @@ export async function executeRunScript(
           storageType: opts?.type,
           filter: opts?.filter,
           key: opts?.key,
+          value: opts?.value,
+        })
+      ).text,
+    route: async (opts: {
+      urlPattern: string;
+      block?: boolean;
+      status?: number;
+      body?: string;
+      contentType?: string;
+      headers?: Record<string, string>;
+    }) =>
+      (
+        await ctx.engine.manageTab(requireTab(), {
+          action: 'route',
+          routeOp: 'add',
+          ...opts,
+        })
+      ).text,
+    unroute: async (urlPattern?: string) =>
+      (
+        await ctx.engine.manageTab(requireTab(), {
+          action: 'route',
+          routeOp: 'clear',
+          urlPattern,
         })
       ).text,
     resize: async (width: number, height: number, opts?: { mobile?: boolean; windowResize?: boolean }) =>

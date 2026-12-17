@@ -318,7 +318,7 @@ export interface RunToolInput {
 }
 
 export interface ManageToolInput {
-  action: 'resize' | 'emulate' | 'reset_emulation' | 'capture_start' | 'capture_stop' | 'storage' | 'status';
+  action: 'resize' | 'emulate' | 'reset_emulation' | 'capture_start' | 'capture_stop' | 'storage' | 'route' | 'status';
   tabId?: number;
   width?: number;
   height?: number;
@@ -333,10 +333,18 @@ export interface ManageToolInput {
   windowResize?: boolean;
   console?: boolean;
   network?: boolean;
-  storageOp?: 'read' | 'clear';
+  storageOp?: 'read' | 'set' | 'clear';
   storageType?: 'all' | 'localStorage' | 'sessionStorage' | 'cookies';
   filter?: string;
   key?: string;
+  value?: string;
+  routeOp?: 'add' | 'list' | 'clear';
+  urlPattern?: string;
+  block?: boolean;
+  status?: number;
+  body?: string;
+  contentType?: string;
+  headers?: Record<string, string>;
   clientId?: string;
 }
 

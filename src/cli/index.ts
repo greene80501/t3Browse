@@ -92,7 +92,7 @@ Page commands:
   t3browse view [--tab <id>] [--mode snapshot|diff|outline|text|markdown|html|tables|links|find|extract|screenshot|console|network|downloads|pdf] [--section <s>] [--selector <s>] [--find <q>] [--offset N] [--annotate] [--schema '<json>'] [--raw-html] [--save <path>]
   t3browse act <action> [target] [value] [--tab <id>] [--label <lbl>] [--role <r>] [--response-url <u|p>] [--download] [--steps '<json>'] [--return diff|snapshot|text|none]
   t3browse run "<code>" [--tab <id>]
-  t3browse manage <resize|emulate|reset_emulation|capture_start|capture_stop|storage|status> [--tab <id>] [--width N] [--height N] [--type all|localStorage|sessionStorage|cookies] [--op read|clear]
+  t3browse manage <resize|emulate|reset_emulation|capture_start|capture_stop|storage|route|status> [--tab <id>] [--width N] [--height N] [--type all|localStorage|sessionStorage|cookies] [--op read|set|clear] [--url-pattern <pat>] [--block] [--status N] [--body <str>]
 `);
 }
 
@@ -510,6 +510,17 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       storageType: strFlag(flags.type) ?? strFlag(flags.storageType),
       filter: strFlag(flags.filter),
       key: strFlag(flags.key),
+      value: strFlag(flags.value),
+      routeOp:
+        strFlag(flags['route-op']) ??
+        strFlag(flags.routeOp) ??
+        (action === 'route' ? (strFlag(flags.op) ?? positional[1]) : undefined),
+      urlPattern: strFlag(flags['url-pattern']) ?? strFlag(flags.urlPattern) ?? strFlag(flags.pattern),
+      block: boolFlag(flags.block),
+      status: numFlag(flags.status),
+      body: strFlag(flags.body),
+      contentType: strFlag(flags['content-type']) ?? strFlag(flags.contentType),
+      headers: strFlag(flags.headers) ? (JSON.parse(strFlag(flags.headers)!) as Record<string, string>) : undefined,
     });
     console.log(res.text);
     return;
