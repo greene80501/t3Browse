@@ -35,6 +35,7 @@ import {
 export interface ExtensionBridge {
   call<T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
   isConnected(): boolean;
+  hasScriptingOps?(): boolean;
 }
 
 export interface ConsoleEntry {
@@ -94,6 +95,8 @@ interface TabRuntime {
   lastSnapshotAt?: number;
   lastSnapshotOptions?: SnapshotOptions;
   refsDirty: boolean;
+  cdpAttached: boolean;
+  lastCdpAt?: number;
   consoleEnabled: boolean;
   networkEnabled: boolean;
   pageEnabled: boolean;
@@ -378,6 +381,7 @@ export class BrowserEngine {
     if (!rt) {
       rt = {
         refsDirty: false,
+        cdpAttached: false,
         consoleEnabled: false,
         networkEnabled: false,
         pageEnabled: false,
@@ -419,16 +423,74 @@ export class BrowserEngine {
   public onTabDetached(tabId: number): void {
     const rt = this.tabRuntimes.get(tabId);
     if (rt) {
+      rt.cdpAttached = false;
+      rt.lastCdpAt = undefined;
       rt.isolatedWorldId = undefined;
       rt.pageEnabled = false;
       rt.focusEmulated = false;
       rt.oopifEnabled = false;
       rt.consoleEnabled = false;
       rt.networkEnabled = false;
+      rt.emulated = false;
+      rt.pendingDialog = undefined;
+      rt.preArmedDialog = undefined;
       rt.oopifSessions.clear();
       rt.refFrames.clear();
       this.rejectOopifPending(rt, 'Tab debugger detached');
     }
+  }
+
+  public hasPersistentCdpHold(tabId: number): boolean {
+    const rt = this.tabRuntimes.get(tabId);
+    if (!rt) return false;
+    return Boolean(rt.consoleEnabled || rt.networkEnabled || rt.emulated || rt.pendingDialog);
+  }
+
+  public getIdleCdpTabs(idleMs: number, now = Date.now()): number[] {
+    const idle: number[] = [];
+    for (const [tabId, rt] of this.tabRuntimes.entries()) {
+      if (!rt.cdpAttached || rt.lastCdpAt === undefined) continue;
+      if (this.hasPersistentCdpHold(tabId)) continue;
+      if (this.tabLocks.has(tabId)) continue;
+      if (now - rt.lastCdpAt > idleMs) {
+        idle.push(tabId);
+      }
+    }
+    return idle;
+  }
+
+  private useQuietScripting(tabId: number): boolean {
+    const rt = this.tabRuntimes.get(tabId);
+    return Boolean(this.bridge.hasScriptingOps?.() && !rt?.pendingDialog);
+  }
+
+  private async runDomOp<T>(
+    tabId: number,
+    op: string,
+    args: Record<string, unknown> | undefined,
+    fallbackExpr: () => string,
+    timeoutMs?: number,
+  ): Promise<T> {
+    if (this.useQuietScripting(tabId)) {
+      return await this.bridge.call<T>('scripting.op', { tabId, op, args }, timeoutMs);
+    }
+    return await this.evalInTab<T>(tabId, fallbackExpr());
+  }
+
+  public async getTabUrl(tabId: number): Promise<string> {
+    if (this.useQuietScripting(tabId)) {
+      const info = await this.bridge.call<{ url?: string }>('scripting.op', { tabId, op: 'pageInfo' });
+      return info?.url ?? '';
+    }
+    return await this.evalInTab<string>(tabId, 'location.href');
+  }
+
+  public async getTabTitle(tabId: number): Promise<string> {
+    if (this.useQuietScripting(tabId)) {
+      const info = await this.bridge.call<{ title?: string }>('scripting.op', { tabId, op: 'pageInfo' });
+      return info?.title ?? '';
+    }
+    return await this.evalInTab<string>(tabId, 'document.title');
   }
 
   public onCdpEvent(tabId: number, method: string, params: Record<string, unknown>): void {
@@ -669,7 +731,12 @@ export class BrowserEngine {
     params?: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<T> {
-    return await this.bridge.call<T>('debugger.send', { tabId, method, params }, timeoutMs);
+    const rt = this.getRuntime(tabId);
+    rt.lastCdpAt = Date.now();
+    const res = await this.bridge.call<T>('debugger.send', { tabId, method, params }, timeoutMs);
+    rt.cdpAttached = true;
+    rt.lastCdpAt = Date.now();
+    return res;
   }
 
   private async ensurePageDomain(tabId: number): Promise<void> {
@@ -922,14 +989,22 @@ export class BrowserEngine {
   private async ensureOopifsIfPageHasIframes(tabId: number): Promise<void> {
     const rt = this.getRuntime(tabId);
     if (rt.oopifEnabled) return;
-    const hasIframe = await this.evalInTab<boolean>(
-      tabId,
-      `Array.from(document.querySelectorAll('iframe')).some((f) => {
-        try { if (f.contentDocument && f.contentDocument.body) return false; } catch {}
-        const r = f.getBoundingClientRect();
-        return r.width >= 40 && r.height >= 40;
-      })`,
-    ).catch(() => false);
+    let hasIframe = false;
+    if (this.useQuietScripting(tabId)) {
+      const info = await this.bridge
+        .call<{ hasCrossOriginIframes?: boolean }>('scripting.op', { tabId, op: 'pageInfo' })
+        .catch(() => null);
+      hasIframe = Boolean(info?.hasCrossOriginIframes);
+    } else {
+      hasIframe = await this.evalInTab<boolean>(
+        tabId,
+        `Array.from(document.querySelectorAll('iframe')).some((f) => {
+          try { if (f.contentDocument && f.contentDocument.body) return false; } catch {}
+          const r = f.getBoundingClientRect();
+          return r.width >= 40 && r.height >= 40;
+        })`,
+      ).catch(() => false);
+    }
     if (hasIframe) {
       await this.ensureOopifAutoAttach(tabId);
       if (rt.oopifSessions.size === 0) await sleep(50);
@@ -1152,16 +1227,24 @@ export class BrowserEngine {
     timeoutMs = 15_000,
     avoidBlank = false,
   ): Promise<void> {
-    await this.ensurePageDomain(tabId).catch(() => undefined);
     const rt = this.getRuntime(tabId);
+    const quiet = this.useQuietScripting(tabId) && state !== 'networkidle';
+    if (!quiet) {
+      await this.ensurePageDomain(tabId).catch(() => undefined);
+    }
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (rt.pendingDialog) return;
       try {
-        const info = await this.evalInTab<{ ready: string; href: string }>(
-          tabId,
-          '({ ready: document.readyState, href: location.href })',
-        );
+        const info = quiet
+          ? await this.bridge.call<{ readyState?: string; url?: string }>('scripting.op', { tabId, op: 'pageInfo' }).then((r) => ({
+              ready: r?.readyState ?? '',
+              href: r?.url ?? '',
+            }))
+          : await this.evalInTab<{ ready: string; href: string }>(
+              tabId,
+              '({ ready: document.readyState, href: location.href })',
+            );
         const ready = info?.ready;
         if (avoidBlank && info?.href === 'about:blank') {
           await sleep(100);
@@ -1201,7 +1284,9 @@ export class BrowserEngine {
             data: { pendingDialog: rt.pendingDialog },
           };
         }
-        await this.ensurePageDomain(tabId).catch(() => undefined);
+        if (!this.useQuietScripting(tabId) || rt.cdpAttached) {
+          await this.ensurePageDomain(tabId).catch(() => undefined);
+        }
         const prevOpts = mode === 'diff' ? rt.lastSnapshotOptions : undefined;
         const effectiveOpts: SnapshotOptions = {
           selector: input.selector ?? prevOpts?.selector,
@@ -1211,9 +1296,11 @@ export class BrowserEngine {
           interactiveOnly: input.interactiveOnly ?? prevOpts?.interactiveOnly,
           maxChars: input.maxChars ?? prevOpts?.maxChars,
         };
-        const rawSnap = await this.evalInTab<SnapshotPayload>(
+        const rawSnap = await this.runDomOp<SnapshotPayload>(
           tabId,
-          buildSnapshotExpression(effectiveOpts),
+          'snapshot',
+          effectiveOpts as Record<string, unknown>,
+          () => buildSnapshotExpression(effectiveOpts),
         );
         const snap = await this.mergeOopifSnapshots(tabId, rawSnap, effectiveOpts);
         const prev = rt.lastSnapshot;
@@ -1238,9 +1325,11 @@ export class BrowserEngine {
             data: { pendingDialog: rt.pendingDialog },
           };
         }
-        const res = await this.evalInTab<{ url: string; title: string; sectionCount: number; text: string }>(
+        const res = await this.runDomOp<{ url: string; title: string; sectionCount: number; text: string }>(
           tabId,
-          buildOutlineExpression(),
+          'outline',
+          undefined,
+          () => buildOutlineExpression(),
         );
         return { text: res?.text ?? '', tabId, data: res };
       }
@@ -1253,7 +1342,9 @@ export class BrowserEngine {
             data: { pendingDialog: rt.pendingDialog },
           };
         }
-        await this.ensurePageDomain(tabId).catch(() => undefined);
+        if (!this.useQuietScripting(tabId) || rt.cdpAttached) {
+          await this.ensurePageDomain(tabId).catch(() => undefined);
+        }
         const needle = input.find ?? input.filter;
         if (!needle) throw new Error('view mode:"find" requires `find` (keyword or phrase to locate)');
         const findOpts: SnapshotOptions = {
@@ -1264,9 +1355,11 @@ export class BrowserEngine {
           interactiveOnly: input.interactiveOnly,
           maxChars: input.maxChars ?? 6000,
         };
-        const rawSnap = await this.evalInTab<SnapshotPayload>(
+        const rawSnap = await this.runDomOp<SnapshotPayload>(
           tabId,
-          buildSnapshotExpression(findOpts),
+          'snapshot',
+          findOpts as Record<string, unknown>,
+          () => buildSnapshotExpression(findOpts),
         );
         const snap = await this.mergeOopifSnapshots(tabId, rawSnap, findOpts);
         const { bodyLines: _bodyLines, ...publicSnap } = snap;
@@ -1274,7 +1367,14 @@ export class BrowserEngine {
       }
 
       if (mode === 'text') {
-        const res = await this.evalInTab<{
+        const textOpts = {
+          selector: input.selector,
+          section: input.section,
+          find: input.find ?? input.filter,
+          offset: input.offset,
+          maxChars: input.maxChars,
+        };
+        const res = await this.runDomOp<{
           ok: boolean;
           error?: string;
           text?: string;
@@ -1283,16 +1383,7 @@ export class BrowserEngine {
           nextOffset?: number | null;
           hasMore?: boolean;
           scanTruncated?: boolean;
-        }>(
-          tabId,
-          buildExtractTextExpression({
-            selector: input.selector,
-            section: input.section,
-            find: input.find ?? input.filter,
-            offset: input.offset,
-            maxChars: input.maxChars,
-          }),
-        );
+        }>(tabId, 'text', textOpts, () => buildExtractTextExpression(textOpts));
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract page text');
         return {
           text: res.text ?? '',
@@ -1308,7 +1399,13 @@ export class BrowserEngine {
       }
 
       if (mode === 'markdown') {
-        const res = await this.evalInTab<{
+        const mdOpts = {
+          selector: input.selector,
+          section: input.section,
+          offset: input.offset,
+          maxChars: input.maxChars,
+        };
+        const res = await this.runDomOp<{
           ok: boolean;
           error?: string;
           text?: string;
@@ -1317,15 +1414,7 @@ export class BrowserEngine {
           nextOffset?: number | null;
           hasMore?: boolean;
           scanTruncated?: boolean;
-        }>(
-          tabId,
-          buildExtractMarkdownExpression({
-            selector: input.selector,
-            section: input.section,
-            offset: input.offset,
-            maxChars: input.maxChars,
-          }),
-        );
+        }>(tabId, 'markdown', mdOpts, () => buildExtractMarkdownExpression(mdOpts));
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract markdown');
         return {
           text: res.text ?? '',
@@ -1341,7 +1430,14 @@ export class BrowserEngine {
       }
 
       if (mode === 'html') {
-        const res = await this.evalInTab<{
+        const htmlOpts = {
+          selector: input.selector,
+          section: input.section,
+          rawHtml: input.rawHtml,
+          offset: input.offset,
+          maxChars: input.maxChars,
+        };
+        const res = await this.runDomOp<{
           ok: boolean;
           error?: string;
           text?: string;
@@ -1349,16 +1445,7 @@ export class BrowserEngine {
           offset?: number;
           nextOffset?: number | null;
           hasMore?: boolean;
-        }>(
-          tabId,
-          buildCleanHtmlExpression({
-            selector: input.selector,
-            section: input.section,
-            rawHtml: input.rawHtml,
-            offset: input.offset,
-            maxChars: input.maxChars,
-          }),
-        );
+        }>(tabId, 'html', htmlOpts, () => buildCleanHtmlExpression(htmlOpts));
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract HTML');
         return {
           text: res.text ?? '',
@@ -1371,43 +1458,52 @@ export class BrowserEngine {
         if (!input.schema || typeof input.schema !== 'object') {
           throw new Error('view mode:"extract" requires `schema` (e.g. { title: "h1", rows: { selector: "tbody tr", fields: { name: "td:nth-child(1)" } } })');
         }
-        const res = await this.evalInTab<{ ok: boolean; error?: string; data?: unknown; text?: string }>(
+        const extOpts = {
+          schema: input.schema,
+          selector: input.selector,
+          section: input.section,
+          limit: input.limit,
+          maxChars: input.maxChars,
+        };
+        const res = await this.runDomOp<{ ok: boolean; error?: string; data?: unknown; text?: string }>(
           tabId,
-          buildExtractStructuredExpression({
-            schema: input.schema,
-            selector: input.selector,
-            section: input.section,
-            limit: input.limit,
-            maxChars: input.maxChars,
-          }),
+          'extract',
+          extOpts,
+          () => buildExtractStructuredExpression(extOpts),
         );
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract structured data');
         return { text: res.text ?? 'null', tabId, data: res.data };
       }
 
       if (mode === 'tables') {
-        const res = await this.evalInTab<{ ok: boolean; error?: string; text?: string }>(
+        const tblOpts = {
+          selector: input.selector,
+          section: input.section,
+          limit: input.limit,
+          maxChars: input.maxChars,
+        };
+        const res = await this.runDomOp<{ ok: boolean; error?: string; text?: string }>(
           tabId,
-          buildExtractTablesExpression({
-            selector: input.selector,
-            section: input.section,
-            limit: input.limit,
-            maxChars: input.maxChars,
-          }),
+          'tables',
+          tblOpts,
+          () => buildExtractTablesExpression(tblOpts),
         );
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract tables');
         return { text: res.text ?? '', tabId };
       }
 
       if (mode === 'links') {
-        const res = await this.evalInTab<{ ok: boolean; error?: string; text?: string }>(
+        const lnkOpts = {
+          selector: input.selector,
+          section: input.section,
+          find: input.find ?? input.filter,
+          limit: input.limit,
+        };
+        const res = await this.runDomOp<{ ok: boolean; error?: string; text?: string }>(
           tabId,
-          buildExtractLinksExpression({
-            selector: input.selector,
-            section: input.section,
-            find: input.find ?? input.filter,
-            limit: input.limit,
-          }),
+          'links',
+          lnkOpts,
+          () => buildExtractLinksExpression(lnkOpts),
         );
         if (!res?.ok) throw new Error(res?.error ?? 'Failed to extract links');
         return { text: res.text ?? '', tabId };
@@ -1530,17 +1626,18 @@ export class BrowserEngine {
     const format = input.format ?? 'jpeg';
     const quality = format === 'png' ? undefined : Math.max(10, Math.min(input.quality ?? 80, 100));
     const maxDim = input.maxDim ?? 1280;
+    const quiet = this.useQuietScripting(tabId);
+    const hasElementTarget = Boolean(input.ref || input.selector || input.section);
 
     let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
 
-    if (input.ref || input.selector || input.section) {
-      const target = await this.evalInTab<ResolvedElementInfo>(
+    if (hasElementTarget) {
+      const targetOpts = { ref: input.ref, selector: input.selector, section: input.section };
+      const target = await this.runDomOp<ResolvedElementInfo>(
         tabId,
-        buildResolveTargetExpression({
-          ref: input.ref,
-          selector: input.selector,
-          section: input.section,
-        }),
+        'resolveTarget',
+        targetOpts,
+        () => buildResolveTargetExpression(targetOpts),
       );
       if (!target?.ok) throw new Error(target?.error ?? 'Target element not found for screenshot');
       const box = {
@@ -1562,10 +1659,15 @@ export class BrowserEngine {
       clip = { x: 0, y: 0, width: w, height: h, scale };
     } else {
       // Viewport capture scaled down to vision-optimal maxDim to save vision tokens
-      const vp = await this.evalInTab<{ w: number; h: number; sx: number; sy: number }>(
-        tabId,
-        '({ w: window.innerWidth, h: window.innerHeight, sx: window.scrollX, sy: window.scrollY })',
-      );
+      const vp = quiet
+        ? await this.bridge
+            .call<{ viewport?: { w: number; h: number; sx: number; sy: number } }>('scripting.op', { tabId, op: 'pageInfo' })
+            .then((r) => r?.viewport)
+            .catch(() => undefined)
+        : await this.evalInTab<{ w: number; h: number; sx: number; sy: number }>(
+            tabId,
+            '({ w: window.innerWidth, h: window.innerHeight, sx: window.scrollX, sy: window.scrollY })',
+          );
       if (vp && (vp.w > maxDim || vp.h > maxDim)) {
         const scale = maxDim / Math.max(vp.w, vp.h);
         clip = { x: vp.sx, y: vp.sy, width: vp.w, height: vp.h, scale };
@@ -1578,7 +1680,7 @@ export class BrowserEngine {
     };
     if (quality !== undefined) params.quality = quality;
     if (clip) params.clip = clip;
-    if (input.fullPage || (clip && (input.ref || input.selector || input.section))) {
+    if (input.fullPage || (clip && hasElementTarget)) {
       params.captureBeyondViewport = true;
     }
 
@@ -1586,11 +1688,15 @@ export class BrowserEngine {
     let annotateCount = 0;
     if (input.annotate) {
       const rt = this.getRuntime(tabId);
-      // Auto-populate interactive refs via the full snapshot+OOPiF path so refFrames & lastSnapshot stay consistent!
-      const liveRefCount = await this.evalInTab<number>(
-        tabId,
-        `(() => { const s = globalThis.__t3bRefs; if (!s) return 0; let n = 0; for (const el of s.values()) if (el && el.isConnected) n++; return n; })()`,
-      ).catch(() => 0);
+      const liveRefCount = quiet
+        ? await this.bridge
+            .call<{ liveRefCount?: number }>('scripting.op', { tabId, op: 'pageInfo' })
+            .then((r) => r?.liveRefCount ?? 0)
+            .catch(() => 0)
+        : await this.evalInTab<number>(
+            tabId,
+            `(() => { const s = globalThis.__t3bRefs; if (!s) return 0; let n = 0; for (const el of s.values()) if (el && el.isConnected) n++; return n; })()`,
+          ).catch(() => 0);
       if (rt.refsDirty || typeof liveRefCount !== 'number' || liveRefCount === 0) {
         rt.refFrames.clear();
         const autoOpts: SnapshotOptions = {
@@ -1600,7 +1706,12 @@ export class BrowserEngine {
           interactiveOnly: true,
           maxChars: 12000,
         };
-        const rawSnap = await this.evalInTab<SnapshotPayload>(tabId, buildSnapshotExpression(autoOpts)).catch(() => null);
+        const rawSnap = await this.runDomOp<SnapshotPayload>(
+          tabId,
+          'snapshot',
+          autoOpts as Record<string, unknown>,
+          () => buildSnapshotExpression(autoOpts),
+        ).catch(() => null);
         if (rawSnap) {
           const merged = await this.mergeOopifSnapshots(tabId, rawSnap, autoOpts).catch(() => rawSnap);
           rt.lastSnapshot = merged.text;
@@ -1609,13 +1720,16 @@ export class BrowserEngine {
           rt.refsDirty = false;
         }
       }
-      const overlayRes = await this.evalInTab<{ count: number; legend: string[] }>(
+      const overlayOpts = {
+        fullPage: input.fullPage,
+        scale: clip?.scale ?? 1,
+        clip: clip && (input.fullPage || hasElementTarget) ? { x: clip.x, y: clip.y, width: clip.width, height: clip.height } : undefined,
+      };
+      const overlayRes = await this.runDomOp<{ count: number; legend: string[] }>(
         tabId,
-        buildAnnotateOverlayExpression({
-          fullPage: input.fullPage,
-          scale: clip?.scale ?? 1,
-          clip: clip ? { x: clip.x, y: clip.y, width: clip.width, height: clip.height } : undefined,
-        }),
+        'annotateOverlay',
+        overlayOpts,
+        () => buildAnnotateOverlayExpression(overlayOpts),
       ).catch(() => ({ count: 0, legend: [] }));
       annotateCount = overlayRes?.count ?? 0;
       if (overlayRes?.legend?.length) {
@@ -1624,14 +1738,34 @@ export class BrowserEngine {
       }
     }
 
-    let shot: { data: string };
+    let shotData: string | undefined;
     try {
-      shot = await this.cdp<{ data: string }>(tabId, 'Page.captureScreenshot', params);
+      // Quiet Mode fast path: active-tab viewport screenshot via chrome.tabs.captureVisibleTab (ZERO debugging bar!)
+      if (quiet && !input.fullPage && !hasElementTarget && format !== 'webp') {
+        const vis = await this.bridge
+          .call<{ ok?: boolean; base64?: string }>('tabs.captureVisible', {
+            tabId,
+            format,
+            quality,
+            maxDim,
+          })
+          .catch(() => null);
+        if (vis?.ok && vis.base64) {
+          shotData = vis.base64;
+        }
+      }
+      if (!shotData) {
+        const shot = await this.cdp<{ data: string }>(tabId, 'Page.captureScreenshot', params);
+        shotData = shot.data;
+      }
     } finally {
       if (input.annotate) {
-        await this.evalInTab(tabId, buildRemoveAnnotateOverlayExpression()).catch(() => undefined);
+        await this.runDomOp(tabId, 'removeAnnotateOverlay', undefined, () => buildRemoveAnnotateOverlayExpression()).catch(
+          () => undefined,
+        );
       }
     }
+    const shot = { data: shotData };
     const mimeType = format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg';
 
     let savedNote = '';
@@ -1665,19 +1799,23 @@ export class BrowserEngine {
     const stepOutputs: string[] = [];
 
     await this.withTabLock(tabId, async () => {
-      await this.ensurePageDomain(tabId);
       const rt = this.getRuntime(tabId);
+      if (!this.useQuietScripting(tabId)) {
+        await this.ensurePageDomain(tabId);
+      }
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i]!;
         const nextStep = steps[i + 1];
+        const expectDialog = step.action !== 'dialog' && nextStep?.action === 'dialog';
         // Pre-arm dialog handler if the immediately following step is `dialog`, preventing click deadlock!
-        if (step.action !== 'dialog' && nextStep?.action === 'dialog') {
+        if (expectDialog) {
+          await this.ensurePageDomain(tabId);
           rt.preArmedDialog = {
             accept: nextStep.accept !== false,
             promptText: nextStep.promptText,
           };
         }
-        const summary = await this.runSingleStep(tabId, step);
+        const summary = await this.runSingleStep(tabId, step, expectDialog);
         stepOutputs.push(summary);
 
         if (nextStep?.action === 'dialog' && rt.preArmedDialog === undefined) {
@@ -1790,10 +1928,12 @@ export class BrowserEngine {
       };
     }
 
-    // 2. Main frame resolution (0ms extra cost when found in main frame)
-    const info = await this.evalInTab<ResolvedElementInfo>(
+    // 2. Main frame resolution (0ms extra cost when found in main frame; quiet when scriptingOps available)
+    const info = await this.runDomOp<ResolvedElementInfo>(
       tabId,
-      buildResolveTargetExpression(exprOpts),
+      'resolveTarget',
+      exprOpts,
+      () => buildResolveTargetExpression(exprOpts),
     );
     if (info?.ok) {
       return { ok: true, x: info.x, y: info.y, info };
@@ -1971,8 +2111,116 @@ export class BrowserEngine {
     }
   }
 
-  private async runSingleStep(tabId: number, step: ActStep): Promise<string> {
+  private async runQuietClick(
+    tabId: number,
+    step: ActStep,
+    clickCount: 1 | 2,
+  ): Promise<
+    | { ok: true; text: string }
+    | { ok: false; fallbackToCdp: boolean }
+  > {
     const rt = this.getRuntime(tabId);
+    const timeoutMs =
+      step.timeoutMs !== undefined
+        ? Math.max(0, Math.min(step.timeoutMs, 30_000))
+        : DEFAULT_ACTION_TIMEOUT_MS;
+    const startTime = Date.now();
+    const deadline = startTime + timeoutMs;
+    const oopifPassAt = timeoutMs === 0 ? startTime : startTime + Math.floor(timeoutMs * 0.75);
+    let oopifChecked = false;
+    let attempt = 0;
+    let firstOccludedAt: number | undefined;
+    let lastErr = 'Failed to click target element';
+
+    while (true) {
+      if (rt.pendingDialog) {
+        throw new Error(`JavaScript ${rt.pendingDialog.type} dialog open: "${rt.pendingDialog.message}"`);
+      }
+      const now = Date.now();
+      const allowOccluded = firstOccludedAt !== undefined && now >= Math.min(deadline, firstOccludedAt + 350);
+      type DomClickRes = {
+        ok: boolean;
+        reason?: ResolveFailureReason | 'needs_cdp_dialog';
+        error?: string;
+        x?: number;
+        y?: number;
+        occludedBy?: string;
+      };
+
+      let timedOutForDialog = false;
+      const clickArgs = {
+        ref: step.ref,
+        selector: step.selector,
+        label: step.label,
+        text: step.text,
+        role: step.role,
+        x: step.x,
+        y: step.y,
+        button: 'left',
+        clickCount,
+        requireEnabled: true,
+        checkOcclusion: true,
+        allowOccluded,
+      };
+      const res = await this.bridge
+        .call<DomClickRes>('scripting.op', { tabId, op: 'domClick', args: clickArgs }, 2000)
+        .catch((err) => {
+          if (err instanceof Error && /timed out/i.test(err.message)) {
+            timedOutForDialog = true;
+            return null;
+          }
+          throw err;
+        });
+
+      if (timedOutForDialog) {
+        // A synchronous alert()/confirm()/prompt() blocked the JS main thread during click!
+        rt.pendingDialog = {
+          type: 'dialog',
+          message: '(JavaScript modal dialog opened during click)',
+          ts: Date.now(),
+        };
+        const targetDesc = step.ref ?? step.selector ?? step.label ?? step.text ?? 'element';
+        return { ok: true, text: `${step.action} ${targetDesc}` };
+      }
+
+      if (res?.ok) {
+        const warn = res.occludedBy ? ` (note: overlapped by ${res.occludedBy})` : '';
+        const targetDesc = step.ref ?? step.selector ?? step.label ?? step.text ?? `(${res.x},${res.y})`;
+        return { ok: true, text: `${step.action} ${targetDesc}${warn}` };
+      }
+
+      if (res?.reason === 'needs_cdp_dialog') {
+        return { ok: false, fallbackToCdp: true };
+      }
+
+      if (res?.reason === 'occluded') {
+        firstOccludedAt ??= Date.now();
+        lastErr = res.error ?? `Element overlapped by ${res.occludedBy}`;
+      } else {
+        lastErr = res?.error ?? 'Failed to click target element';
+        if (res?.reason === 'not_found' && !step.ref && !oopifChecked && now >= oopifPassAt) {
+          oopifChecked = true;
+          await this.ensureOopifsIfPageHasIframes(tabId);
+          if (rt.oopifSessions.size > 0) {
+            return { ok: false, fallbackToCdp: true };
+          }
+        }
+        if (!isTransientReason(res?.reason)) {
+          throw new Error(lastErr);
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(attempt > 0 && timeoutMs > 0 ? `Timed out after ${timeoutMs}ms: ${lastErr}` : lastErr);
+      }
+      attempt++;
+      await sleep(Math.min(nextPollDelayMs(attempt), Math.max(10, deadline - Date.now())));
+    }
+  }
+
+  private async runSingleStep(tabId: number, step: ActStep, expectDialog = false): Promise<string> {
+    const rt = this.getRuntime(tabId);
+    const quiet = this.useQuietScripting(tabId);
 
     switch (step.action) {
       case 'goto': {
@@ -1982,12 +2230,34 @@ export class BrowserEngine {
           throw new Error(`Cannot navigate agent tab to restricted Chrome internal page (${url}).`);
         }
         rt.isolatedWorldId = undefined;
+        rt.refFrames.clear();
+        if (quiet && !rt.cdpAttached && step.waitUntil !== 'networkidle' && !expectDialog) {
+          await this.bridge.call('tabs.navigate', {
+            tabId,
+            url,
+            waitForLoad: true,
+            timeoutMs: step.timeoutMs ?? 20_000,
+          });
+          await this.waitForLoadState(tabId, step.waitUntil ?? 'domcontentloaded', step.timeoutMs ?? 20_000);
+          return `goto ${url}`;
+        }
+        await this.ensurePageDomain(tabId);
         await this.cdp(tabId, 'Page.navigate', { url });
         await this.waitForLoadState(tabId, step.waitUntil ?? 'domcontentloaded', step.timeoutMs ?? 20_000);
         return `goto ${url}`;
       }
 
       case 'back': {
+        if (quiet && !rt.cdpAttached && !expectDialog) {
+          rt.isolatedWorldId = undefined;
+          rt.refFrames.clear();
+          const bres = await this.bridge.call<{ unchanged?: boolean }>('tabs.goBack', { tabId });
+          if (bres?.unchanged) return 'back (already at start of history)';
+          await this.waitForLoadState(tabId, 'domcontentloaded', step.timeoutMs ?? 15_000);
+          const url = await this.getTabUrl(tabId).catch(() => '');
+          return `back -> ${url}`;
+        }
+        await this.ensurePageDomain(tabId);
         const hist = await this.cdp<{ currentIndex: number; entries: Array<{ id: number; url: string }> }>(
           tabId,
           'Page.getNavigationHistory',
@@ -2001,6 +2271,16 @@ export class BrowserEngine {
       }
 
       case 'forward': {
+        if (quiet && !rt.cdpAttached && !expectDialog) {
+          rt.isolatedWorldId = undefined;
+          rt.refFrames.clear();
+          const fres = await this.bridge.call<{ unchanged?: boolean }>('tabs.goForward', { tabId });
+          if (fres?.unchanged) return 'forward (already at end of history)';
+          await this.waitForLoadState(tabId, 'domcontentloaded', step.timeoutMs ?? 15_000);
+          const url = await this.getTabUrl(tabId).catch(() => '');
+          return `forward -> ${url}`;
+        }
+        await this.ensurePageDomain(tabId);
         const hist = await this.cdp<{ currentIndex: number; entries: Array<{ id: number; url: string }> }>(
           tabId,
           'Page.getNavigationHistory',
@@ -2015,6 +2295,13 @@ export class BrowserEngine {
 
       case 'reload': {
         rt.isolatedWorldId = undefined;
+        rt.refFrames.clear();
+        if (quiet && !rt.cdpAttached && step.waitUntil !== 'networkidle' && !expectDialog) {
+          await this.bridge.call('tabs.reload', { tabId, timeoutMs: step.timeoutMs ?? 15_000 });
+          await this.waitForLoadState(tabId, step.waitUntil ?? 'domcontentloaded', step.timeoutMs ?? 15_000);
+          return 'reload';
+        }
+        await this.ensurePageDomain(tabId);
         await this.cdp(tabId, 'Page.reload', { ignoreCache: false });
         await this.waitForLoadState(tabId, step.waitUntil ?? 'domcontentloaded', step.timeoutMs ?? 15_000);
         return 'reload';
@@ -2023,6 +2310,18 @@ export class BrowserEngine {
       case 'click':
       case 'dblclick':
       case 'rightclick': {
+        const canQuietClick =
+          quiet &&
+          !step.trusted &&
+          !expectDialog &&
+          step.action !== 'rightclick' &&
+          !(step.modifiers && step.modifiers.length > 0) &&
+          !(step.ref && rt.refFrames.has(step.ref));
+        if (canQuietClick) {
+          const qres = await this.runQuietClick(tabId, step, step.action === 'dblclick' ? 2 : 1);
+          if (qres.ok) return qres.text;
+        }
+        await this.ensurePageDomain(tabId);
         const { x, y, info, iframeHost } = await this.resolvePoint(tabId, step, true, true, true);
         const button = step.action === 'rightclick' ? 'right' : 'left';
         const clickCount = step.action === 'dblclick' ? 2 : 1;
@@ -2034,6 +2333,40 @@ export class BrowserEngine {
       }
 
       case 'hover': {
+        if (quiet && !step.trusted && !(step.ref && rt.refFrames.has(step.ref)) && step.x === undefined) {
+          const timeoutMs =
+            step.timeoutMs !== undefined ? Math.max(0, Math.min(step.timeoutMs, 30_000)) : DEFAULT_ACTION_TIMEOUT_MS;
+          const deadline = Date.now() + timeoutMs;
+          let attempt = 0;
+          let fellBackToOopif = false;
+          while (true) {
+            const hres = await this.bridge.call<{ ok?: boolean; reason?: ResolveFailureReason; x?: number; y?: number; error?: string }>(
+              'scripting.op',
+              {
+                tabId,
+                op: 'domHover',
+                args: { ref: step.ref, selector: step.selector, label: step.label, text: step.text, role: step.role },
+              },
+            );
+            if (hres?.ok) {
+              const targetDesc = step.ref ?? step.selector ?? step.label ?? step.text ?? `(${hres.x},${hres.y})`;
+              return `hover ${targetDesc}`;
+            }
+            if (hres?.reason === 'not_found' && !step.ref && Date.now() >= deadline) {
+              await this.ensureOopifsIfPageHasIframes(tabId);
+              if (rt.oopifSessions.size > 0) {
+                fellBackToOopif = true;
+                break;
+              }
+            }
+            if (!isTransientReason(hres?.reason) || Date.now() >= deadline) {
+              throw new Error(hres?.error ?? 'Failed to hover target element');
+            }
+            attempt++;
+            await sleep(Math.min(nextPollDelayMs(attempt), Math.max(10, deadline - Date.now())));
+          }
+          if (!fellBackToOopif) return 'hover';
+        }
         const { x, y, iframeHost } = await this.resolvePoint(tabId, step, false, true, false);
         await this.cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
         const iframeNote = iframeHost ? ` (in iframe ${iframeHost})` : '';
@@ -2043,14 +2376,15 @@ export class BrowserEngine {
 
       case 'fill': {
         const val = step.value ?? step.text ?? '';
-        const fillExpr = buildFillExpression({
+        const fillArgs = {
           ref: step.ref,
           selector: step.selector,
           label: step.label,
           role: step.role,
           value: val,
           clear: step.clear,
-        });
+        };
+        const fillExpr = buildFillExpression(fillArgs);
         type FillRes = {
           ok: boolean;
           reason?: ResolveFailureReason;
@@ -2086,7 +2420,7 @@ export class BrowserEngine {
             iframeHost = shortIframeHost(session.url);
             res = await this.evalInOopif<FillRes>(tabId, session, fillExpr, { timeoutMs: remMs });
           } else {
-            res = await this.evalInTab<FillRes>(tabId, fillExpr);
+            res = await this.runDomOp<FillRes>(tabId, 'fill', fillArgs, () => fillExpr);
             if (res && !res.ok && res.reason === 'not_found' && !step.ref && !oopifChecked && now >= oopifPassAt) {
               oopifChecked = true;
               const opDeadline = Date.now() + remMs;
@@ -2125,7 +2459,14 @@ export class BrowserEngine {
           }
         }
         if (step.submit) {
-          await this.pressKey(tabId, 'Enter');
+          if (quiet && !res.needsInsertText && !iframeHost && !expectDialog) {
+            const pr = await this.bridge
+              .call<{ needsCdp?: boolean }>('scripting.op', { tabId, op: 'domPressKey', args: { key: 'Enter' } })
+              .catch(() => ({ needsCdp: true }));
+            if (pr?.needsCdp) await this.pressKey(tabId, 'Enter');
+          } else {
+            await this.pressKey(tabId, 'Enter');
+          }
         }
         const iframeNote = iframeHost ? ` (in iframe ${iframeHost})` : '';
         return `fill ${step.ref ?? step.selector ?? step.label ?? 'active'} (${val.length} chars)${step.submit ? ' + Enter' : ''}${iframeNote}`;
@@ -2133,6 +2474,34 @@ export class BrowserEngine {
 
       case 'type': {
         const text = step.text ?? step.value ?? '';
+        const delayMs = step.delayMs ?? 0;
+        if (
+          quiet &&
+          !step.trusted &&
+          delayMs === 0 &&
+          !step.clear &&
+          !(step.ref && rt.refFrames.has(step.ref)) &&
+          step.x === undefined &&
+          !expectDialog
+        ) {
+          const tres = await this.bridge
+            .call<{ ok?: boolean; needsCdp?: boolean; error?: string }>('scripting.op', {
+              tabId,
+              op: 'domType',
+              args: { ref: step.ref, selector: step.selector, label: step.label, role: step.role, text },
+            })
+            .catch(() => ({ ok: false, needsCdp: true }));
+          if (tres?.ok && !tres.needsCdp) {
+            if (step.submit) {
+              const pr = await this.bridge
+                .call<{ needsCdp?: boolean }>('scripting.op', { tabId, op: 'domPressKey', args: { key: 'Enter' } })
+                .catch(() => ({ needsCdp: true }));
+              if (pr?.needsCdp) await this.pressKey(tabId, 'Enter');
+            }
+            return `type (${text.length} chars)${step.submit ? ' + Enter' : ''}`;
+          }
+        }
+        await this.ensurePageDomain(tabId);
         if (step.ref || step.selector || step.label || (step.x !== undefined && step.y !== undefined)) {
           const { x, y } = await this.resolvePoint(tabId, step, false, false, true);
           await this.dispatchMouseClick(tabId, x, y);
@@ -2141,7 +2510,6 @@ export class BrowserEngine {
           await this.pressKey(tabId, 'Control+a');
           await this.pressKey(tabId, 'Backspace');
         }
-        const delayMs = step.delayMs ?? 0;
         if (delayMs > 0) {
           for (const ch of text) {
             await this.cdp(tabId, 'Input.insertText', { text: ch });
@@ -2159,6 +2527,19 @@ export class BrowserEngine {
       case 'press': {
         const key = step.key ?? step.value;
         if (!key) throw new Error('press requires key (e.g. "Enter", "Control+a", "Escape")');
+        const hasModChord = key.includes('+') || Boolean(step.modifiers && step.modifiers.length > 0);
+        if (quiet && !step.trusted && !hasModChord && !expectDialog && !(step.ref && rt.refFrames.has(step.ref))) {
+          if (step.ref || step.selector || step.label) {
+            await this.runQuietClick(tabId, step, 1);
+          }
+          const pr = await this.bridge
+            .call<{ ok?: boolean; needsCdp?: boolean }>('scripting.op', { tabId, op: 'domPressKey', args: { key } })
+            .catch(() => ({ ok: false, needsCdp: true }));
+          if (pr?.ok && !pr.needsCdp) {
+            return `press ${key}`;
+          }
+        }
+        await this.ensurePageDomain(tabId);
         if (step.ref || step.selector || step.label) {
           const { x, y } = await this.resolvePoint(tabId, step, false, false, false);
           await this.dispatchMouseClick(tabId, x, y);
@@ -2170,7 +2551,8 @@ export class BrowserEngine {
       case 'select': {
         const value = step.value ?? step.text;
         if (value === undefined) throw new Error('select requires value');
-        const selectExpr = buildSelectExpression({ ref: step.ref, selector: step.selector, label: step.label, value });
+        const selectArgs = { ref: step.ref, selector: step.selector, label: step.label, value };
+        const selectExpr = buildSelectExpression(selectArgs);
         type SelectRes = { ok: boolean; reason?: ResolveFailureReason; error?: string; selectedText?: string };
         const timeoutMs =
           step.timeoutMs !== undefined
@@ -2200,7 +2582,7 @@ export class BrowserEngine {
             iframeHost = shortIframeHost(session.url);
             res = await this.evalInOopif<SelectRes>(tabId, session, selectExpr, { timeoutMs: remMs });
           } else {
-            res = await this.evalInTab<SelectRes>(tabId, selectExpr);
+            res = await this.runDomOp<SelectRes>(tabId, 'select', selectArgs, () => selectExpr);
             if (res && !res.ok && res.reason === 'not_found' && !step.ref && !oopifChecked && now >= oopifPassAt) {
               oopifChecked = true;
               const opDeadline = Date.now() + remMs;
@@ -2236,6 +2618,38 @@ export class BrowserEngine {
       case 'check':
       case 'uncheck': {
         const wantChecked = step.action === 'check';
+        if (quiet && !step.trusted && !(step.ref && rt.refFrames.has(step.ref)) && step.x === undefined) {
+          const timeoutMs =
+            step.timeoutMs !== undefined ? Math.max(0, Math.min(step.timeoutMs, 30_000)) : DEFAULT_ACTION_TIMEOUT_MS;
+          const deadline = Date.now() + timeoutMs;
+          let attempt = 0;
+          let lastErr = `Failed to ${step.action} element`;
+          let fellBackToOopif = false;
+          while (true) {
+            const cres = await this.bridge.call<{ ok?: boolean; reason?: ResolveFailureReason; error?: string }>('scripting.op', {
+              tabId,
+              op: 'check',
+              args: { ref: step.ref, selector: step.selector, label: step.label, text: step.text, role: step.role, checked: wantChecked },
+            });
+            if (cres?.ok) {
+              return `${step.action} ${step.ref ?? step.selector ?? step.label ?? step.text}`;
+            }
+            lastErr = cres?.error ?? lastErr;
+            if (cres?.reason === 'not_found' && !step.ref && Date.now() >= deadline) {
+              await this.ensureOopifsIfPageHasIframes(tabId);
+              if (rt.oopifSessions.size > 0) {
+                fellBackToOopif = true;
+                break;
+              }
+            }
+            if (!isTransientReason(cres?.reason) || Date.now() >= deadline) {
+              throw new Error(attempt > 0 && timeoutMs > 0 ? `Timed out after ${timeoutMs}ms: ${lastErr}` : lastErr);
+            }
+            attempt++;
+            await sleep(Math.min(nextPollDelayMs(attempt), Math.max(10, deadline - Date.now())));
+          }
+          if (!fellBackToOopif) return `${step.action}`;
+        }
         const { x, y, info, iframeHost } = await this.resolvePoint(tabId, step, false, true, true);
         if (info?.checked !== wantChecked) {
           await this.dispatchMouseClick(tabId, x, y);
@@ -2245,6 +2659,37 @@ export class BrowserEngine {
       }
 
       case 'drag': {
+        if (
+          quiet &&
+          !step.trusted &&
+          !(step.ref && rt.refFrames.has(step.ref)) &&
+          !(step.toRef && rt.refFrames.has(step.toRef))
+        ) {
+          const dres = await this.bridge.call<{ ok?: boolean; from?: [number, number]; to?: [number, number]; error?: string }>(
+            'scripting.op',
+            {
+              tabId,
+              op: 'domDrag',
+              args: {
+                ref: step.ref,
+                selector: step.selector,
+                label: step.label,
+                text: step.text,
+                role: step.role,
+                x: step.x,
+                y: step.y,
+                toRef: step.toRef,
+                toSelector: step.toSelector,
+                toX: step.toX,
+                toY: step.toY,
+              },
+            },
+          );
+          if (dres?.ok && dres.from && dres.to) {
+            return `drag (${dres.from[0]},${dres.from[1]}) -> (${dres.to[0]},${dres.to[1]})`;
+          }
+        }
+        await this.ensurePageDomain(tabId);
         const from = await this.resolvePoint(tabId, step);
         const to = await this.resolvePoint(tabId, {
           action: 'hover',
@@ -2337,7 +2782,7 @@ export class BrowserEngine {
           return `scroll wheel (${dx}, ${dy}) at (${step.x},${step.y})`;
         }
 
-        const scrollExpr = buildScrollExpression({
+        const scrollArgs = {
           ref: step.ref,
           selector: step.selector,
           label: step.label,
@@ -2346,7 +2791,8 @@ export class BrowserEngine {
           direction: step.direction,
           deltaX: step.deltaX,
           deltaY: step.deltaY,
-        });
+        };
+        const scrollExpr = buildScrollExpression(scrollArgs);
         const hasTarget = Boolean(step.ref || step.selector || step.label || step.text);
         const timeoutMs = hasTarget
           ? step.timeoutMs !== undefined
@@ -2367,7 +2813,7 @@ export class BrowserEngine {
             iframeHost = shortIframeHost(session.url);
             res = await this.evalInOopif<ScrollResultInfo>(tabId, session, scrollExpr, { timeoutMs: remMs });
           } else {
-            res = await this.evalInTab<ScrollResultInfo>(tabId, scrollExpr);
+            res = await this.runDomOp<ScrollResultInfo>(tabId, 'scroll', scrollArgs, () => scrollExpr);
           }
           if (res?.ok) break;
           const errMsg = res?.error ?? 'Scroll failed';
@@ -2395,23 +2841,32 @@ export class BrowserEngine {
         const timeoutMs = step.timeoutMs ?? 15_000;
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
-          const matched = await this.evalInTab<boolean>(
-            tabId,
-            `(() => {
-              const sel = ${JSON.stringify(step.selector ?? null)};
-              const txt = ${JSON.stringify(step.text ?? null)};
-              const urlPart = ${JSON.stringify(step.url ?? null)};
-              if (urlPart && !location.href.includes(urlPart)) return false;
-              if (sel) {
-                const el = document.querySelector(sel);
-                if (!el) return false;
-                const r = el.getBoundingClientRect();
-                if (r.width === 0 && r.height === 0) return false;
-              }
-              if (txt && !(document.body?.innerText || '').includes(txt)) return false;
-              return true;
-            })()`,
-          ).catch(() => false);
+          const matched = quiet
+            ? await this.bridge
+                .call<{ matched?: boolean }>('scripting.op', {
+                  tabId,
+                  op: 'waitCheck',
+                  args: { selector: step.selector, text: step.text, url: step.url },
+                })
+                .then((r) => Boolean(r?.matched))
+                .catch(() => false)
+            : await this.evalInTab<boolean>(
+                tabId,
+                `(() => {
+                  const sel = ${JSON.stringify(step.selector ?? null)};
+                  const txt = ${JSON.stringify(step.text ?? null)};
+                  const urlPart = ${JSON.stringify(step.url ?? null)};
+                  if (urlPart && !location.href.includes(urlPart)) return false;
+                  if (sel) {
+                    const el = document.querySelector(sel);
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 && r.height === 0) return false;
+                  }
+                  if (txt && !(document.body?.innerText || '').includes(txt)) return false;
+                  return true;
+                })()`,
+              ).catch(() => false);
           if (matched) {
             return `wait matched (${step.text ?? step.selector ?? step.url ?? 'ready'})`;
           }
@@ -2473,40 +2928,73 @@ export class BrowserEngine {
           return `upload ${resolvedFiles.length} file(s) (in iframe ${shortIframeHost(session.url)})`;
         }
 
+        // Bridge chrome.scripting ISOLATED world refs/selectors (including Shadow DOM & same-origin iframes) to CDP DOM.setFileInputFiles
+        let uploadMarker: string | undefined;
+        if (quiet) {
+          let markAttempt = 0;
+          while (true) {
+            const mres = await this.bridge.call<{ ok?: boolean; token?: string; reason?: ResolveFailureReason; error?: string }>(
+              'scripting.op',
+              {
+                tabId,
+                op: 'markUploadTarget',
+                args: { ref: step.ref, selector: step.selector ?? (!step.ref && !step.label && !step.text && !step.role ? 'input[type="file"]' : undefined), label: step.label, text: step.text, role: step.role },
+              },
+            );
+            if (mres?.ok && mres.token) {
+              uploadMarker = mres.token;
+              break;
+            }
+            if (!isTransientReason(mres?.reason) || Date.now() >= deadline) {
+              throw new Error(mres?.error ?? 'File input element not found');
+            }
+            markAttempt++;
+            await sleep(Math.min(nextPollDelayMs(markAttempt), Math.max(10, deadline - Date.now())));
+          }
+        }
+
         await this.cdp(tabId, 'DOM.getDocument', { depth: 1 });
         let attempt = 0;
         let objectId: string | undefined;
 
-        while (true) {
-          const contextId = await this.ensureIsolatedWorld(tabId);
-          const expr = step.ref
-            ? `(() => { const el = globalThis.__t3bRefs?.get(${JSON.stringify(step.ref)}); return el && el.isConnected ? el : null; })()`
-            : `document.querySelector(${JSON.stringify(step.selector ?? 'input[type="file"]')})`;
-          const evalRes = await this.cdp<{ result?: { objectId?: string; subtype?: string } }>(tabId, 'Runtime.evaluate', {
-            expression: expr,
-            contextId,
-            returnByValue: false,
-          });
-          if (evalRes.result?.objectId && evalRes.result.subtype !== 'null') {
-            objectId = evalRes.result.objectId;
-            break;
-          }
-          if (step.ref || Date.now() >= deadline) {
-            throw new Error(
-              step.ref
-                ? `Ref ${step.ref} is stale or not found. Take a fresh snapshot.`
-                : `File input element not found (${step.selector ?? 'input[type="file"]'})`,
-            );
-          }
-          attempt++;
-          await sleep(Math.min(nextPollDelayMs(attempt), Math.max(10, deadline - Date.now())));
-        }
-
         try {
-          const { nodeId } = await this.cdp<{ nodeId: number }>(tabId, 'DOM.requestNode', { objectId });
-          await this.cdp(tabId, 'DOM.setFileInputFiles', { nodeId, files: resolvedFiles });
+          while (true) {
+            const contextId = await this.ensureIsolatedWorld(tabId);
+            const expr = uploadMarker
+              ? `(() => { const sel = '[data-t3b-upload=' + ${JSON.stringify(JSON.stringify(uploadMarker))} + ']'; const search = (doc) => { const direct = doc.querySelector(sel); if (direct) return direct; const stack = [doc.documentElement]; while (stack.length) { const c = stack.pop(); if (!c) continue; if (c.shadowRoot) { const h = c.shadowRoot.querySelector(sel); if (h) return h; for (const ch of c.shadowRoot.children) stack.push(ch); } if (c.tagName === 'IFRAME') { try { if (c.contentDocument) { const h = search(c.contentDocument); if (h) return h; } } catch {} } for (const ch of c.children) stack.push(ch); } return null; }; return search(document); })()`
+              : step.ref
+                ? `(() => { const el = globalThis.__t3bRefs?.get(${JSON.stringify(step.ref)}); return el && el.isConnected ? el : null; })()`
+                : `document.querySelector(${JSON.stringify(step.selector ?? 'input[type="file"]')})`;
+            const evalRes = await this.cdp<{ result?: { objectId?: string; subtype?: string } }>(tabId, 'Runtime.evaluate', {
+              expression: expr,
+              contextId,
+              returnByValue: false,
+            });
+            if (evalRes.result?.objectId && evalRes.result.subtype !== 'null') {
+              objectId = evalRes.result.objectId;
+              break;
+            }
+            if (step.ref || uploadMarker || Date.now() >= deadline) {
+              throw new Error(
+                step.ref
+                  ? `Ref ${step.ref} is stale or not found. Take a fresh snapshot.`
+                  : `File input element not found (${step.selector ?? 'input[type="file"]'})`,
+              );
+            }
+            attempt++;
+            await sleep(Math.min(nextPollDelayMs(attempt), Math.max(10, deadline - Date.now())));
+          }
+
+          try {
+            const { nodeId } = await this.cdp<{ nodeId: number }>(tabId, 'DOM.requestNode', { objectId });
+            await this.cdp(tabId, 'DOM.setFileInputFiles', { nodeId, files: resolvedFiles });
+          } finally {
+            await this.cdp(tabId, 'Runtime.releaseObject', { objectId }).catch(() => undefined);
+          }
         } finally {
-          await this.cdp(tabId, 'Runtime.releaseObject', { objectId }).catch(() => undefined);
+          if (uploadMarker) {
+            await this.bridge.call('scripting.op', { tabId, op: 'unmarkUploadTarget', args: { token: uploadMarker } }).catch(() => undefined);
+          }
         }
         return `upload ${resolvedFiles.length} file(s)`;
       }

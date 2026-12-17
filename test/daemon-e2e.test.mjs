@@ -1131,3 +1131,235 @@ setTimeout(() => process.exit(0), 15000).unref();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('Hybrid Quiet Mode runs reading, active screenshots, navigation, and DOM actions with ZERO debugger/CDP calls, escalates on demand, and fast auto-detaches idle CDP', async () => {
+  const token = 'd'.repeat(64);
+  const daemon = new T3BrowseDaemon({
+    token,
+    writeStateFile: false,
+    cdpIdleDetachMs: 250,
+    borrowedIdleDetachMs: 60_000,
+    ownedIdleTtlMs: 60_000,
+    daemonIdleShutdownMs: 0,
+  });
+  const port = await daemon.start(0);
+  const ext = new MockChromeExtension(port, token);
+
+  const scriptingOps = [];
+  let cdpCalls = [];
+  let detachCount = 0;
+
+  // Upgrade mock extension to advertise scriptingOps: true and NEVER eagerly attach debugger on open/use
+  const origConnect = ext.connect.bind(ext);
+  ext.connect = () =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`, {
+        headers: { Origin: `chrome-extension://${PINNED_EXTENSION_ID}` },
+      });
+      ext.ws = ws;
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            token,
+            extensionId: PINNED_EXTENSION_ID,
+            version: '0.1.0',
+            capabilities: { scriptingOps: true },
+          }),
+        );
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'hello_ack') {
+          resolve(msg);
+          return;
+        }
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', ts: msg.ts }));
+          return;
+        }
+        if (msg.type === 'request') {
+          const p = msg.params || {};
+          try {
+            if (msg.method === 'tabs.open') {
+              const tabId = ext.nextTabId++;
+              const tab = {
+                tabId,
+                windowId: 1,
+                index: ext.tabs.size,
+                url: p.url || 'about:blank',
+                title: 'Quiet Page',
+                active: true,
+                pinned: false,
+                groupId: 777,
+                groupTitle: p.task || 'Agent',
+                groupColor: 'blue',
+                ownership: 'owned',
+                task: p.task || 'Agent',
+                attached: false,
+              };
+              ext.tabs.set(tabId, tab);
+              ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: tab }));
+              return;
+            }
+            if (msg.method === 'tabs.navigate') {
+              const tab = ext.tabs.get(Number(p.tabId));
+              if (tab) tab.url = String(p.url);
+              ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: { tabId: p.tabId, url: p.url } }));
+              return;
+            }
+            if (msg.method === 'tabs.captureVisible') {
+              ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: { ok: true, base64: Buffer.from('quiet-jpg').toString('base64'), mimeType: 'image/jpeg' } }));
+              return;
+            }
+            if (msg.method === 'scripting.op') {
+              scriptingOps.push(p.op);
+              const tab = ext.tabs.get(Number(p.tabId));
+              let result;
+              switch (p.op) {
+                case 'pageInfo':
+                  result = { readyState: 'complete', url: tab?.url || 'https://quiet.example/', title: 'Quiet Page', viewport: { w: 1200, h: 800, sx: 0, sy: 0 }, liveRefCount: 2, hasCrossOriginIframes: false };
+                  break;
+                case 'outline':
+                  result = { url: tab?.url, title: 'Quiet Page', sectionCount: 1, text: '# Outline: Quiet Page\n\n[s1] main "Body"' };
+                  break;
+                case 'snapshot':
+                  result = { url: tab?.url, title: 'Quiet Page', viewport: { width: 1200, height: 800, scrollX: 0, scrollY: 0, scrollHeight: 800 }, refCount: 2, truncated: false, hasCrossOriginIframes: false, text: '# Quiet Page — https://quiet.example/\nviewport: 1200x800 | refs: 2\n\n[e1] input "Name"\n[e2] button "Go"' };
+                  break;
+                case 'text':
+                case 'markdown':
+                case 'html':
+                case 'tables':
+                case 'links':
+                  result = { ok: true, text: `quiet-${p.op}-content`, totalChars: 20, offset: 0, nextOffset: null, hasMore: false };
+                  break;
+                case 'extract':
+                  result = { ok: true, data: { title: 'Quiet Page' }, text: '{"title":"Quiet Page"}' };
+                  break;
+                case 'domClick':
+                  if (p.args?.selector === '#alert-trigger') {
+                    result = { ok: false, reason: 'needs_cdp_dialog', error: 'JS dialog' };
+                  } else {
+                    result = { ok: true, x: 50, y: 60, tagName: 'BUTTON', name: 'Go' };
+                  }
+                  break;
+                case 'domHover':
+                  result = { ok: true, x: 50, y: 60, tagName: 'BUTTON' };
+                  break;
+                case 'fill':
+                  result = { ok: true, needsInsertText: false, tagName: 'INPUT' };
+                  break;
+                case 'select':
+                  result = { ok: true, selectedText: 'Pro' };
+                  break;
+                case 'check':
+                  result = { ok: true, checked: true };
+                  break;
+                case 'domDrag':
+                  result = { ok: true, from: [10, 10], to: [100, 100] };
+                  break;
+                case 'scroll':
+                  result = { ok: true, mode: 'window', target: 'window', dx: 0, dy: 400, scrollPos: 400, maxScroll: 1000, pct: 40, atEdge: null };
+                  break;
+                case 'waitCheck':
+                  result = { matched: true };
+                  break;
+                case 'domPressKey':
+                  result = { ok: true, needsCdp: false };
+                  break;
+                case 'resolveTarget':
+                  result = { ok: true, x: 50, y: 60, docX: 50, docY: 60, width: 80, height: 30, tagName: 'BUTTON' };
+                  break;
+                default:
+                  result = { ok: true };
+              }
+              ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result }));
+              return;
+            }
+            if (msg.method === 'debugger.send') {
+              cdpCalls.push(p.method);
+            }
+            if (msg.method === 'debugger.detach') {
+              detachCount++;
+            }
+            ext.handleRequest(msg);
+          } catch (err) {
+            ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: false, error: err.message }));
+          }
+        }
+      });
+      ws.on('error', reject);
+    });
+
+  void origConnect;
+  try {
+    await ext.connect();
+    assert.equal(daemon.hasScriptingOps(), true);
+
+    // 1. Open tab + ALL normal reads, active screenshot, navigation, DOM actions, and run() -> ZERO CDP calls!
+    const opened = await daemon.handleTabs({ action: 'open', url: 'https://quiet.example/', task: 'Quiet Sprint' });
+    const tabId = opened.tabId;
+    await daemon.handleView({ tabId, mode: 'outline' });
+    await daemon.handleView({ tabId, mode: 'snapshot' });
+    await daemon.handleView({ tabId, mode: 'text' });
+    await daemon.handleView({ tabId, mode: 'markdown' });
+    await daemon.handleView({ tabId, mode: 'html' });
+    await daemon.handleView({ tabId, mode: 'extract', schema: { title: 'h1' } });
+    await daemon.handleView({ tabId, mode: 'tables' });
+    await daemon.handleView({ tabId, mode: 'links' });
+    const shot = await daemon.handleView({ tabId, mode: 'screenshot' });
+    assert.ok(shot.image?.base64);
+    await daemon.handleAct({
+      tabId,
+      steps: [
+        { action: 'goto', url: 'https://quiet.example/next' },
+        { action: 'fill', ref: 'e1', value: 'Wyatt' },
+        { action: 'click', ref: 'e2' },
+        { action: 'hover', ref: 'e2' },
+        { action: 'select', selector: '#plan', value: 'Pro' },
+        { action: 'check', selector: '#agree' },
+        { action: 'scroll', direction: 'down' },
+        { action: 'drag', selector: '#a', toSelector: '#b' },
+        { action: 'press', key: 'Enter' },
+        { action: 'wait', text: 'Done' },
+      ],
+      returnView: 'diff',
+    });
+    const runOut = await daemon.handleRun({
+      tabId,
+      code: `return { url: await page.url(), title: await page.title(), txt: await page.readPageText() };`,
+    });
+    assert.match(runOut.text, /quiet\.example\/next/);
+    assert.equal(cdpCalls.length, 0, `Expected ZERO CDP calls in Quiet Mode, got: ${cdpCalls.join(', ')}`);
+    assert.equal(ext.tabs.get(tabId).attached, false, 'Debugger must remain unattached in Quiet Mode');
+    assert.ok(scriptingOps.includes('snapshot') && scriptingOps.includes('domClick') && scriptingOps.includes('fill'));
+
+    // 2. Escalation on demand (e.g. inline JS dialog click or trusted:true click) attaches CDP, then auto-detaches after cdpIdleDetachMs!
+    await daemon.handleAct({ tabId, steps: [{ action: 'click', selector: '#alert-trigger' }], returnView: 'none' });
+    assert.ok(cdpCalls.includes('Input.dispatchMouseEvent'), 'needs_cdp_dialog must escalate to CDP');
+    assert.equal(ext.tabs.get(tabId).attached, true);
+
+    // Wait for fast auto-detach sweeper (~250ms idle + 500ms sweep tick)
+    await new Promise((r) => setTimeout(r, 950));
+    assert.ok(detachCount >= 1, 'Idle CDP debugger must auto-detach rapidly');
+    assert.equal(ext.tabs.get(tabId).attached, false, 'Debugger should be detached after idle window');
+    assert.equal(ext.tabs.has(tabId), true, 'Owned tab must stay open when CDP auto-detaches');
+
+    // 3. Persistent CDP hold (network capture active) MUST NOT auto-detach until capture_stop!
+    await daemon.handleManage({ action: 'capture_start', tabId, console: false, network: true });
+    assert.equal(ext.tabs.get(tabId).attached, true);
+    const prevDetachCount = detachCount;
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(detachCount, prevDetachCount, 'Must NOT auto-detach while network capture is active');
+    assert.equal(ext.tabs.get(tabId).attached, true);
+
+    // Stopping capture releases hold -> sweeper detaches on next idle cycle!
+    await daemon.handleManage({ action: 'capture_stop', tabId, console: false, network: true });
+    await new Promise((r) => setTimeout(r, 950));
+    assert.ok(detachCount > prevDetachCount, 'Debugger must auto-detach once capture_stop releases hold');
+    assert.equal(ext.tabs.get(tabId).attached, false);
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});

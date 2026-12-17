@@ -91,6 +91,7 @@ const actStepSchema = z.object({
   timeoutMs: z.number().optional(),
   waitUntil: z.enum(['domcontentloaded', 'load', 'networkidle']).optional(),
   modifiers: z.array(z.enum(['Alt', 'Control', 'Meta', 'Shift'])).optional(),
+  trusted: z.boolean().optional(),
 });
 
 export async function startMcpServer(

@@ -23,7 +23,8 @@ export const DEFAULT_PORT = 19222;
 export const FALLBACK_PORTS = [19222, 19223, 19224, 19225, 19226] as const;
 
 export const DEFAULT_OWNED_IDLE_TTL_MS = 5 * 60 * 1000; // 5 minutes for forgotten agent-owned tabs
-export const DEFAULT_BORROWED_DETACH_IDLE_MS = 45 * 1000; // 45s idle auto-detach on user tabs (clears debugging bar!)
+export const DEFAULT_CDP_IDLE_DETACH_MS = 5 * 1000; // 5s idle auto-detach for Chrome debugger when no capture/emulation/dialog is active
+export const DEFAULT_BORROWED_DETACH_IDLE_MS = 5 * 1000; // 5s idle auto-detach on user tabs (clears debugging bar fast!)
 export const DEFAULT_DAEMON_IDLE_SHUTDOWN_MS = 30 * 60 * 1000; // 30m idle daemon shutdown
 export const DEFAULT_CLIENT_EXIT_GRACE_MS = 3000; // 3s grace on MCP disconnect before closing owned tabs
 

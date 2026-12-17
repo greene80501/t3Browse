@@ -6,6 +6,7 @@ import {
   APP_VERSION,
   clearDaemonStateIfOwned,
   DEFAULT_BORROWED_DETACH_IDLE_MS,
+  DEFAULT_CDP_IDLE_DETACH_MS,
   DEFAULT_CLIENT_EXIT_GRACE_MS,
   DEFAULT_DAEMON_IDLE_SHUTDOWN_MS,
   DEFAULT_OWNED_IDLE_TTL_MS,
@@ -58,6 +59,7 @@ export interface DaemonOptions {
   port?: number;
   token?: string;
   allowAnyExtensionOrigin?: boolean;
+  cdpIdleDetachMs?: number;
   borrowedIdleDetachMs?: number;
   ownedIdleTtlMs?: number;
   clientExitGraceMs?: number;
@@ -68,6 +70,7 @@ export interface DaemonOptions {
 export class T3BrowseDaemon implements ExtensionBridge {
   private readonly token: string;
   private readonly allowAnyExtensionOrigin: boolean;
+  private readonly cdpIdleDetachMs: number;
   private readonly borrowedIdleDetachMs: number;
   private readonly ownedIdleTtlMs: number;
   private readonly clientExitGraceMs: number;
@@ -78,7 +81,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
   private wss: WebSocketServer | null = null;
   private extSocket: WebSocket | null = null;
   private extReady = false;
-  private extInfo: { extensionId?: string; version?: string; userAgent?: string } = {};
+  private extInfo: { extensionId?: string; version?: string; userAgent?: string; capabilities?: { scriptingOps?: boolean } } = {};
   private extWaiters: Array<{ resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
 
   private readonly pendingCalls = new Map<string, PendingExtCall>();
@@ -95,6 +98,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
   constructor(opts: DaemonOptions = {}) {
     this.token = opts.token ?? getOrCreateToken();
     this.allowAnyExtensionOrigin = opts.allowAnyExtensionOrigin ?? process.env.T3BROWSE_ALLOW_ANY_EXT === '1';
+    this.cdpIdleDetachMs = opts.cdpIdleDetachMs ?? Number(process.env.T3BROWSE_CDP_DETACH_MS || DEFAULT_CDP_IDLE_DETACH_MS);
     this.borrowedIdleDetachMs = opts.borrowedIdleDetachMs ?? Number(process.env.T3BROWSE_BORROWED_DETACH_MS || DEFAULT_BORROWED_DETACH_IDLE_MS);
     this.ownedIdleTtlMs = opts.ownedIdleTtlMs ?? Number(process.env.T3BROWSE_OWNED_IDLE_TTL_MS || DEFAULT_OWNED_IDLE_TTL_MS);
     this.clientExitGraceMs = opts.clientExitGraceMs ?? DEFAULT_CLIENT_EXIT_GRACE_MS;
@@ -105,6 +109,10 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
   public isConnected(): boolean {
     return Boolean(this.extSocket && this.extReady && this.extSocket.readyState === 1);
+  }
+
+  public hasScriptingOps(): boolean {
+    return Boolean(this.isConnected() && this.extInfo.capabilities?.scriptingOps);
   }
 
   public async start(requestedPort?: number): Promise<number> {
@@ -260,6 +268,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
           extensionId: msg.extensionId,
           version: msg.version,
           userAgent: msg.userAgent,
+          capabilities: msg.capabilities,
         };
 
         this.sendToExtension({ type: 'hello_ack', daemonVersion: APP_VERSION, port: this.port });
@@ -453,7 +462,11 @@ export class T3BrowseDaemon implements ExtensionBridge {
   }
 
   private startSweeper(): void {
-    const intervalMs = Math.max(2000, Math.min(15_000, Math.floor(this.borrowedIdleDetachMs / 3)));
+    const activeWindow = Math.min(
+      this.cdpIdleDetachMs > 0 ? this.cdpIdleDetachMs : 15_000,
+      this.borrowedIdleDetachMs > 0 ? this.borrowedIdleDetachMs : 15_000,
+    );
+    const intervalMs = Math.max(500, Math.min(2000, Math.floor(activeWindow / 3)));
     this.sweepInterval = setInterval(() => {
       void this.runSweep();
     }, intervalMs);
@@ -469,23 +482,39 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
 
     const now = Date.now();
-    const borrowedToDetach: number[] = [];
+    const cdpToDetach = new Set<number>();
+    const borrowedToRelease: number[] = [];
     const ownedToClose: number[] = [];
+
+    // Fast CDP auto-detach (5s default): clears Chrome's debugging bar right after CDP-only ops
+    // whenever console/network capture, device emulation, or a JS dialog isn't actively holding it.
+    if (this.cdpIdleDetachMs > 0) {
+      for (const tabId of this.engine.getIdleCdpTabs(this.cdpIdleDetachMs, now)) {
+        cdpToDetach.add(tabId);
+      }
+    }
 
     for (const [tabId, meta] of this.tabTouchTimes.entries()) {
       const idle = now - meta.lastUsedAt;
-      if (meta.ownership === 'borrowed' && this.borrowedIdleDetachMs > 0 && idle > this.borrowedIdleDetachMs) {
-        borrowedToDetach.push(tabId);
+      if (
+        meta.ownership === 'borrowed' &&
+        this.borrowedIdleDetachMs > 0 &&
+        idle > this.borrowedIdleDetachMs &&
+        !this.engine.hasPersistentCdpHold(tabId)
+      ) {
+        borrowedToRelease.push(tabId);
+        cdpToDetach.add(tabId);
       } else if (meta.ownership === 'owned' && !meta.keepOpen && this.ownedIdleTtlMs > 0 && idle > this.ownedIdleTtlMs) {
         ownedToClose.push(tabId);
       }
     }
 
-    if (borrowedToDetach.length > 0) {
-      for (const id of borrowedToDetach) {
-        await this.call('debugger.detach', { tabId: id }).catch(() => undefined);
-        this.tabTouchTimes.delete(id);
-      }
+    for (const id of cdpToDetach) {
+      await this.call('debugger.detach', { tabId: id }).catch(() => undefined);
+      this.engine.onTabDetached(id);
+    }
+    for (const id of borrowedToRelease) {
+      this.tabTouchTimes.delete(id);
     }
 
     if (ownedToClose.length > 0) {
@@ -789,6 +818,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
       const lines = [
         `t3Browse daemon v${APP_VERSION} (${APP_BUILD_HASH}) on 127.0.0.1:${this.port}`,
         `Extension: ${extStatus.connected ? `connected (${extStatus.extensionId ?? this.extInfo.extensionId})` : 'NOT CONNECTED (open Chrome with dist/extension loaded)'}`,
+        `Mode: ${this.hasScriptingOps() ? `Hybrid Quiet Mode (chrome.scripting default; ${Math.round(this.cdpIdleDetachMs / 1000)}s CDP auto-detach)` : `CDP Mode (${Math.round(this.cdpIdleDetachMs / 1000)}s auto-detach; reload extension for Quiet Mode)`}`,
         `Active tabs: ${extStatus.ownedTabIds.length} owned, ${extStatus.borrowedTabIds.length} borrowed, ${extStatus.attachedTabIds.length} debugger-attached`,
       ];
       if (extStatus.taskGroups.length > 0) {

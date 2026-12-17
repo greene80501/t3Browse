@@ -117,7 +117,10 @@ async function saveState(): Promise<void> {
 
 async function updateBadge(): Promise<void> {
   try {
-    const activeCount = attachedTabs.size + Object.keys(state.ownedTabs).length;
+    const activeSet = new Set<number>(attachedTabs);
+    for (const id of Object.keys(state.ownedTabs)) activeSet.add(Number(id));
+    for (const id of Object.keys(state.borrowedTabs)) activeSet.add(Number(id));
+    const activeCount = activeSet.size;
     if (!wsReady) {
       await chrome.action.setBadgeText({ text: '' });
       await chrome.action.setTitle({ title: 't3Browse (waiting for daemon)' });
@@ -217,6 +220,9 @@ async function connect(): Promise<void> {
       extensionId: chrome.runtime.id,
       version: manifest.version,
       userAgent: navigator.userAgent,
+      capabilities: {
+        scriptingOps: Boolean(chrome.scripting?.executeScript),
+      },
     });
   });
 
@@ -600,7 +606,7 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
     await waitForTabComplete(tabId, url, 10_000);
   }
 
-  if (params.attach !== false && !isRestrictedChromeUrl(url)) {
+  if (params.attach === true && !isRestrictedChromeUrl(url)) {
     await ensureAttached(tabId).catch(() => undefined);
   }
 
@@ -648,7 +654,7 @@ async function attachUserTab(params: Record<string, unknown>): Promise<ChromeTab
     await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
   }
 
-  if (params.attach !== false) {
+  if (params.attach === true) {
     await ensureAttached(tabId);
   }
 
@@ -838,6 +844,186 @@ async function getStatus(): Promise<Record<string, unknown>> {
   };
 }
 
+// ── Quiet Mode (chrome.scripting + chrome.tabs, ZERO debugging bar) ───────
+
+function touchTabLastUsed(tabId: number): void {
+  const key = String(tabId);
+  if (state.ownedTabs[key]) {
+    state.ownedTabs[key]!.lastUsedAt = Date.now();
+  } else if (state.borrowedTabs[key]) {
+    state.borrowedTabs[key]!.lastUsedAt = Date.now();
+  }
+}
+
+async function runScriptingOp(
+  tabId: number,
+  op: string,
+  args?: Record<string, unknown>,
+): Promise<unknown> {
+  if (!chrome.scripting?.executeScript) {
+    throw new Error('chrome.scripting API unavailable');
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab) throw new Error(`Tab ${tabId} no longer exists`);
+  if (isRestrictedChromeUrl(tab.url ?? '')) {
+    throw new Error(
+      `Cannot automate Chrome internal/restricted page (${tab.url}). Navigate to a normal http(s) URL first.`,
+    );
+  }
+  touchTabLastUsed(tabId);
+
+  const invoke = async (): Promise<{ loaded: boolean; value?: unknown; error?: string }> => {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'ISOLATED',
+      func: (opName: string, opArgs: Record<string, unknown> | undefined) => {
+        const fn = (globalThis as unknown as { __t3bRunOp?: (o: string, a?: Record<string, unknown>) => unknown }).__t3bRunOp;
+        if (typeof fn !== 'function') return { loaded: false };
+        try {
+          return { loaded: true, value: fn(opName, opArgs) };
+        } catch (err) {
+          return { loaded: true, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      args: [op, args],
+    });
+    const first = res?.[0]?.result as { loaded: boolean; value?: unknown; error?: string } | undefined;
+    return first ?? { loaded: false };
+  };
+
+  let out = await invoke();
+  if (!out.loaded) {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'ISOLATED',
+      files: ['content-ops.js'],
+    });
+    out = await invoke();
+  }
+  if (!out.loaded) {
+    throw new Error('Failed to load t3Browse content-ops into tab');
+  }
+  if (out.error) {
+    throw new Error(out.error);
+  }
+  return out.value;
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function captureVisibleTabQuiet(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const tabId = Number(params.tabId);
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab) throw new Error(`Tab ${tabId} not found`);
+  if (!tab.active) return { ok: false, reason: 'not_active' };
+
+  const win = await chrome.windows.get(tab.windowId).catch(() => undefined);
+  if (!win || win.state === 'minimized') return { ok: false, reason: 'minimized' };
+
+  const format = params.format === 'png' ? 'png' : 'jpeg';
+  const quality = format === 'jpeg' ? Math.max(10, Math.min(Number(params.quality ?? 80), 100)) : undefined;
+  const maxDim = Math.max(200, Math.min(Number(params.maxDim ?? 1280), 4096));
+  const mimeType = format === 'png' ? 'image/png' : 'image/jpeg';
+
+  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+    format,
+    ...(quality !== undefined ? { quality } : {}),
+  });
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return { ok: false, reason: 'invalid_data_url' };
+  let base64 = dataUrl.slice(commaIdx + 1);
+
+  // Downscale cleanly in OffscreenCanvas if larger than maxDim (keeps vision token cost tiny!)
+  if (typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap === 'function') {
+    try {
+      const resp = await fetch(dataUrl);
+      const blob = await resp.blob();
+      const bitmap = await createImageBitmap(blob);
+      const w = bitmap.width;
+      const h = bitmap.height;
+      if (w > maxDim || h > maxDim) {
+        const scale = maxDim / Math.max(w, h);
+        const tw = Math.max(1, Math.round(w * scale));
+        const th = Math.max(1, Math.round(h * scale));
+        const canvas = new OffscreenCanvas(tw, th);
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, tw, th);
+          const resized = await canvas.convertToBlob({
+            type: mimeType,
+            ...(quality !== undefined ? { quality: quality / 100 } : {}),
+          });
+          base64 = arrayBufferToBase64(await resized.arrayBuffer());
+        }
+      }
+      bitmap.close();
+    } catch {
+      // Fall back to original captured dataUrl base64
+    }
+  }
+
+  touchTabLastUsed(tabId);
+  return { ok: true, base64, mimeType };
+}
+
+async function runNavigationAndWait(
+  tabId: number,
+  trigger: () => Promise<void>,
+  timeoutMs = 15_000,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    let done = false;
+    let sawLoading = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(hashFallback);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve();
+    };
+    const onUpdated = (updatedId: number, changeInfo: chrome.tabs.OnUpdatedInfo) => {
+      if (updatedId !== tabId) return;
+      if (changeInfo.status === 'loading') {
+        sawLoading = true;
+        clearTimeout(hashFallback);
+      } else if (changeInfo.status === 'complete' && sawLoading) {
+        finish();
+      }
+    };
+    const onRemoved = (removedId: number) => {
+      if (removedId === tabId) finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    // Same-document #hash changes never emit 'loading'; resolve promptly if no load starts
+    const hashFallback = setTimeout(() => {
+      if (!sawLoading) finish();
+    }, 450);
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+
+    trigger().catch((err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(hashFallback);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      reject(err);
+    });
+  });
+}
+
 // ── RPC Dispatcher ────────────────────────────────────────────────────────
 
 async function handleRequest(req: DaemonToExtRequest): Promise<void> {
@@ -875,6 +1061,73 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
         result = { tabId, active: true };
         break;
       }
+      case 'tabs.navigate': {
+        const tabId = Number(params.tabId);
+        const url = String(params.url ?? '');
+        if (!url || isRestrictedChromeUrl(url)) {
+          throw new Error(`Cannot navigate to restricted Chrome URL: ${url}`);
+        }
+        touchTabLastUsed(tabId);
+        if (params.waitForLoad !== false) {
+          await runNavigationAndWait(
+            tabId,
+            async () => {
+              await chrome.tabs.update(tabId, { url });
+            },
+            Number(params.timeoutMs ?? 15_000),
+          );
+        } else {
+          await chrome.tabs.update(tabId, { url });
+        }
+        const fresh = await chrome.tabs.get(tabId).catch(() => undefined);
+        result = { tabId, url: fresh?.url ?? url };
+        break;
+      }
+      case 'tabs.goBack': {
+        const tabId = Number(params.tabId);
+        touchTabLastUsed(tabId);
+        let unchanged = false;
+        try {
+          await runNavigationAndWait(tabId, () => chrome.tabs.goBack(tabId), Number(params.timeoutMs ?? 10_000));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/history|cannot go back|no .* page/i.test(msg)) unchanged = true;
+          else throw err;
+        }
+        result = { tabId, unchanged };
+        break;
+      }
+      case 'tabs.goForward': {
+        const tabId = Number(params.tabId);
+        touchTabLastUsed(tabId);
+        let unchanged = false;
+        try {
+          await runNavigationAndWait(tabId, () => chrome.tabs.goForward(tabId), Number(params.timeoutMs ?? 10_000));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/history|cannot go forward|no .* page/i.test(msg)) unchanged = true;
+          else throw err;
+        }
+        result = { tabId, unchanged };
+        break;
+      }
+      case 'tabs.reload': {
+        const tabId = Number(params.tabId);
+        touchTabLastUsed(tabId);
+        await runNavigationAndWait(tabId, () => chrome.tabs.reload(tabId), Number(params.timeoutMs ?? 15_000));
+        result = { tabId };
+        break;
+      }
+      case 'tabs.captureVisible':
+        result = await captureVisibleTabQuiet(params);
+        break;
+      case 'scripting.op':
+        result = await runScriptingOp(
+          Number(params.tabId),
+          String(params.op ?? ''),
+          (params.args as Record<string, unknown> | undefined) ?? undefined,
+        );
+        break;
       case 'debugger.attach':
         await ensureAttached(Number(params.tabId));
         result = { tabId: Number(params.tabId), attached: true };

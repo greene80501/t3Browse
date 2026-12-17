@@ -177,8 +177,8 @@ export async function executeRunScript(
       (await ctx.engine.manageTab(requireTab(), { action: 'capture_start', ...opts })).text,
     captureStop: async (opts?: { console?: boolean; network?: boolean }) =>
       (await ctx.engine.manageTab(requireTab(), { action: 'capture_stop', ...opts })).text,
-    url: () => ctx.engine.evalInTab<string>(requireTab(), 'location.href'),
-    title: () => ctx.engine.evalInTab<string>(requireTab(), 'document.title'),
+    url: () => ctx.engine.getTabUrl(requireTab()),
+    title: () => ctx.engine.getTabTitle(requireTab()),
     get state() {
       return getTabState();
     },

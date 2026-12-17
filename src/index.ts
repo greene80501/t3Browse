@@ -13,6 +13,7 @@ export {
   buildSnapshotExpression,
   computeSnapshotDiff,
 } from './daemon/snapshot-script.js';
+export { dispatchDomOp } from './shared/dom-ops.js';
 export {
   APP_BUILD_HASH,
   computeChromeExtensionId,

@@ -233,6 +233,17 @@ async function main() {
     sourcemap: false,
   });
 
+  await esbuild.build({
+    entryPoints: [path.join(rootDir, 'src', 'extension', 'content-ops.ts')],
+    outfile: path.join(extDistDir, 'content-ops.js'),
+    bundle: true,
+    minify: true,
+    platform: 'browser',
+    format: 'iife',
+    target: 'chrome120',
+    sourcemap: false,
+  });
+
   // 4. Copy manifest & popup HTML
   fs.copyFileSync(manifestPath, path.join(extDistDir, 'manifest.json'));
   fs.copyFileSync(path.join(rootDir, 'src', 'extension', 'popup.html'), path.join(extDistDir, 'popup.html'));

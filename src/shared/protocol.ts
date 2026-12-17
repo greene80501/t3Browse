@@ -61,6 +61,12 @@ export type ExtMethod =
   | 'tabs.finishTask'
   | 'tabs.focus'
   | 'tabs.groupUpdate'
+  | 'tabs.navigate'
+  | 'tabs.goBack'
+  | 'tabs.goForward'
+  | 'tabs.reload'
+  | 'tabs.captureVisible'
+  | 'scripting.op'
   | 'debugger.attach'
   | 'debugger.detach'
   | 'debugger.send'
@@ -98,6 +104,9 @@ export interface ExtToDaemonHello {
   extensionId: string;
   version: string;
   userAgent?: string;
+  capabilities?: {
+    scriptingOps?: boolean;
+  };
 }
 
 export interface ExtToDaemonResponse {
@@ -238,6 +247,7 @@ export interface ActStep {
   timeoutMs?: number;
   waitUntil?: 'domcontentloaded' | 'load' | 'networkidle';
   modifiers?: Array<'Alt' | 'Control' | 'Meta' | 'Shift'>;
+  trusted?: boolean;
 }
 
 export interface ActToolInput extends Partial<ActStep> {
