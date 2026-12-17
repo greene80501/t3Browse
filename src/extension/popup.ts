@@ -17,14 +17,25 @@ interface ActiveTabItem {
   tabId: number;
   title: string;
   url: string;
+  domain?: string | null;
+  protectedRule?: string | null;
   attached: boolean;
   ownership: 'user' | 'owned' | 'borrowed';
+}
+
+interface LastActionItem {
+  label: string;
+  ms?: number;
+  ts: number;
 }
 
 interface PopupStatus {
   connected: boolean;
   port: number | null;
   extensionVersion?: string;
+  paused?: boolean;
+  protectedDomains?: string[];
+  lastAction?: LastActionItem | null;
   ownedTabIds: number[];
   borrowedTabIds: number[];
   attachedTabIds: number[];
@@ -56,10 +67,48 @@ const sessionsBody = document.getElementById('sessionsBody')!;
 const currentTabCard = document.getElementById('currentTabCard')!;
 const currentTabTitle = document.getElementById('currentTabTitle')!;
 const currentTabTag = document.getElementById('currentTabTag')!;
+const protectCurrentBtn = document.getElementById('protectCurrentBtn') as HTMLButtonElement;
+const protectCurrentLabel = document.getElementById('protectCurrentLabel')!;
+const protectedCountEl = document.getElementById('protectedCount')!;
+const protectedListEl = document.getElementById('protectedList')!;
+const toggleAddDomainBtn = document.getElementById('toggleAddDomainBtn') as HTMLButtonElement;
+const addDomainForm = document.getElementById('addDomainForm') as HTMLFormElement;
+const domainInput = document.getElementById('domainInput') as HTMLInputElement;
+const pauseBtn = document.getElementById('pauseBtn') as HTMLButtonElement;
+const pauseIcon = document.getElementById('pauseIcon')!;
+const pausedBanner = document.getElementById('pausedBanner')!;
+const resumeBtn = document.getElementById('resumeBtn') as HTMLButtonElement;
 const footerHint = document.getElementById('footerHint')!;
 const detachBtn = document.getElementById('detachBtn') as HTMLButtonElement;
 const closeOwnedBtn = document.getElementById('closeOwnedBtn') as HTMLButtonElement;
 const reconnectBtn = document.getElementById('reconnectBtn') as HTMLButtonElement;
+
+let latestPaused = false;
+let latestActiveDomain: string | null = null;
+let latestActiveProtectedRule: string | null = null;
+
+function formatAge(ts: number): string {
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 5) return 'just now';
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  return `${Math.floor(min / 60)}h ago`;
+}
+
+function renderProtectedDomains(domains: string[]): void {
+  protectedCountEl.textContent = String(domains.length);
+  if (domains.length === 0) {
+    protectedListEl.innerHTML = `<span class="protect-empty">No blocked domains — agents can use normal sites</span>`;
+    return;
+  }
+  protectedListEl.innerHTML = domains
+    .map(
+      (d) =>
+        `<span class="domain-chip">${escapeHtml(d)}<button type="button" data-remove-domain="${escapeHtml(d)}" title="Unprotect ${escapeHtml(d)}">&times;</button></span>`,
+    )
+    .join('');
+}
 
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -153,15 +202,38 @@ async function refresh(): Promise<void> {
     versionTag.textContent = `v${status.extensionVersion}`;
   }
 
-  if (status.connected) {
+  latestPaused = Boolean(status.paused);
+  pausedBanner.style.display = latestPaused ? 'flex' : 'none';
+  pauseBtn.classList.toggle('paused', latestPaused);
+  pauseBtn.title = latestPaused ? 'Resume agent control' : 'Pause all agent control';
+  pauseIcon.innerHTML = latestPaused
+    ? `<polygon points="6 4 20 12 6 20 6 4"/>`
+    : `<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>`;
+
+  if (latestPaused) {
+    statusPill.className = 'status-pill paused';
+    statusText.textContent = 'Paused';
+  } else if (status.connected) {
     statusPill.className = 'status-pill connected';
     statusText.textContent = `:${status.port ?? 19222}`;
-    footerHint.textContent = 'Live bridge · auto-cleanup enabled';
   } else {
     statusPill.className = 'status-pill';
     statusText.textContent = 'Standby';
+  }
+
+  if (status.lastAction?.label) {
+    const msPart = typeof status.lastAction.ms === 'number' ? ` · ${status.lastAction.ms}ms` : '';
+    footerHint.textContent = `${status.lastAction.label}${msPart} · ${formatAge(status.lastAction.ts)}`;
+    footerHint.title = footerHint.textContent;
+  } else if (latestPaused) {
+    footerHint.textContent = 'All agent actions blocked';
+  } else if (status.connected) {
+    footerHint.textContent = 'Quiet Mode · auto-cleanup';
+  } else {
     footerHint.textContent = 'Wakes automatically on agent call';
   }
+
+  renderProtectedDomains(status.protectedDomains ?? []);
 
   const ownedCount = status.ownedTabIds?.length ?? 0;
   const borrowedCount = status.borrowedTabIds?.length ?? 0;
@@ -179,7 +251,25 @@ async function refresh(): Promise<void> {
   if (status.activeTab) {
     currentTabCard.style.display = 'flex';
     currentTabTitle.textContent = status.activeTab.title || shortHost(status.activeTab.url);
-    if (status.activeTab.ownership === 'owned') {
+    latestActiveDomain = status.activeTab.domain ?? null;
+    latestActiveProtectedRule = status.activeTab.protectedRule ?? null;
+
+    if (latestActiveDomain) {
+      protectCurrentBtn.style.display = 'inline-flex';
+      const isProtected = Boolean(latestActiveProtectedRule);
+      protectCurrentBtn.classList.toggle('active', isProtected);
+      protectCurrentLabel.textContent = isProtected ? 'Protected' : 'Protect';
+      protectCurrentBtn.title = isProtected
+        ? `Unprotect ${latestActiveProtectedRule}`
+        : `Protect ${latestActiveDomain} from agents`;
+    } else {
+      protectCurrentBtn.style.display = 'none';
+    }
+
+    if (latestActiveProtectedRule) {
+      currentTabTag.className = 'tag protected';
+      currentTabTag.textContent = 'Blocked';
+    } else if (status.activeTab.ownership === 'owned') {
       currentTabTag.className = 'tag owned';
       currentTabTag.textContent = 'Agent tab';
     } else if (status.activeTab.ownership === 'borrowed' || status.activeTab.attached) {
@@ -190,6 +280,8 @@ async function refresh(): Promise<void> {
       currentTabTag.textContent = 'Your tab';
     }
   } else {
+    latestActiveDomain = null;
+    latestActiveProtectedRule = null;
     currentTabCard.style.display = 'none';
   }
 }
@@ -225,6 +317,51 @@ sessionsBody.addEventListener('click', async (e) => {
   if (focusTab && Number(focusTab) > 0) {
     await chrome.runtime.sendMessage({ type: 'popup:focus_tab', tabId: Number(focusTab) });
   }
+});
+
+pauseBtn.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'popup:set_paused', paused: !latestPaused });
+  await refresh();
+});
+
+resumeBtn.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'popup:set_paused', paused: false });
+  await refresh();
+});
+
+protectCurrentBtn.addEventListener('click', async () => {
+  if (latestActiveProtectedRule) {
+    await chrome.runtime.sendMessage({ type: 'popup:remove_protected', domain: latestActiveProtectedRule });
+  } else if (latestActiveDomain) {
+    await chrome.runtime.sendMessage({ type: 'popup:add_protected', domain: latestActiveDomain });
+  }
+  await refresh();
+});
+
+toggleAddDomainBtn.addEventListener('click', () => {
+  const showing = addDomainForm.style.display !== 'none';
+  addDomainForm.style.display = showing ? 'none' : 'flex';
+  if (!showing) domainInput.focus();
+});
+
+addDomainForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const raw = domainInput.value.trim();
+  if (!raw) return;
+  const res = (await chrome.runtime.sendMessage({ type: 'popup:add_protected', domain: raw })) as { ok?: boolean } | undefined;
+  if (res?.ok) {
+    domainInput.value = '';
+    addDomainForm.style.display = 'none';
+    await refresh();
+  }
+});
+
+protectedListEl.addEventListener('click', async (e) => {
+  const btn = (e.target as HTMLElement).closest('[data-remove-domain]') as HTMLElement | null;
+  const domain = btn?.getAttribute('data-remove-domain');
+  if (!domain) return;
+  await chrome.runtime.sendMessage({ type: 'popup:remove_protected', domain });
+  await refresh();
 });
 
 detachBtn.addEventListener('click', async () => {

@@ -4,6 +4,8 @@ import {
   compactDisplayUrl,
   findBestMatchingTab,
   isRestrictedChromeUrl,
+  matchProtectedDomain,
+  normalizeDomainPattern,
   normalizeNavigateUrl,
   normalizeUrlForDiff,
 } from '../dist/lib.mjs';
@@ -112,4 +114,22 @@ test('normalizeUrlForDiff ignores playback timestamps, hashes, and tracking para
   const b = normalizeUrlForDiff('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1042s&pp=xyz');
   assert.equal(a, b);
   assert.equal(a, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+});
+
+test('normalizeDomainPattern and matchProtectedDomain enforce exact & subdomain matching without false positives', () => {
+  assert.equal(normalizeDomainPattern('https://www.chase.com/login?foo=1'), 'chase.com');
+  assert.equal(normalizeDomainPattern('*.1password.com'), '1password.com');
+  assert.equal(normalizeDomainPattern('mail.google.com'), 'mail.google.com');
+  assert.equal(normalizeDomainPattern('10.11.8.146:4000'), '10.11.8.146');
+  assert.equal(normalizeDomainPattern('chrome://settings'), null);
+  assert.equal(normalizeDomainPattern('not a valid domain'), null);
+
+  const rules = ['chase.com', 'mail.google.com', '1password.com'];
+  assert.equal(matchProtectedDomain('https://chase.com/', rules), 'chase.com');
+  assert.equal(matchProtectedDomain('https://secure.chase.com/web/auth', rules), 'chase.com');
+  assert.equal(matchProtectedDomain('https://www.chase.com/', rules), 'chase.com');
+  assert.equal(matchProtectedDomain('https://not-chase.com/', rules), null);
+  assert.equal(matchProtectedDomain('https://mail.google.com/mail/u/0/', rules), 'mail.google.com');
+  assert.equal(matchProtectedDomain('https://docs.google.com/document/d/1', rules), null);
+  assert.equal(matchProtectedDomain('chrome://extensions/', rules), null);
 });

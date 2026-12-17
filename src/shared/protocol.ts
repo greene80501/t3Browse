@@ -28,6 +28,7 @@ export interface ChromeTabInfo {
   task?: string;
   keepOpen?: boolean;
   attached: boolean;
+  protected?: boolean;
   lastUsedAt?: number;
 }
 
@@ -39,11 +40,20 @@ export interface TaskGroupSummary {
   collapsed?: boolean;
 }
 
+export interface LastActionInfo {
+  label: string;
+  ms?: number;
+  ts: number;
+}
+
 export interface ExtensionStatus {
   connected: boolean;
   extensionId?: string;
   extensionVersion?: string;
   userAgent?: string;
+  paused?: boolean;
+  protectedDomains?: string[];
+  lastAction?: LastActionInfo | null;
   attachedTabIds: number[];
   ownedTabIds: number[];
   borrowedTabIds: number[];
@@ -96,7 +106,19 @@ export interface WirePong {
   ts: number;
 }
 
-export type DaemonToExtMessage = DaemonToExtRequest | DaemonToExtHelloAck | WirePing | WirePong;
+export interface DaemonToExtActivity {
+  type: 'activity';
+  label: string;
+  ms?: number;
+  ts: number;
+}
+
+export type DaemonToExtMessage =
+  | DaemonToExtRequest
+  | DaemonToExtHelloAck
+  | DaemonToExtActivity
+  | WirePing
+  | WirePong;
 
 export interface ExtToDaemonHello {
   type: 'hello';

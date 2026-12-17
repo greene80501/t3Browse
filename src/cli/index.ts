@@ -4,20 +4,27 @@ import {
   callDaemonTool,
   ensureDaemonRunning,
   findRunningDaemon,
+  readDiskBuildHash,
   stopRunningDaemon,
 } from '../daemon/lifecycle.js';
 import {
+  APP_BUILD_HASH,
   APP_NAME,
   APP_VERSION,
   getOrCreateToken,
   getTokenPath,
   PINNED_EXTENSION_ID,
+  readToken,
 } from '../shared/config.js';
+import type { ExtensionStatus } from '../shared/protocol.js';
 import {
+  buildMcpArgs,
   discoverAgentTargets,
+  inspectAgentConfig,
   installCliShim,
   installForAgent,
   type SupportedAgent,
+  type ToolsProfile,
 } from './installer.js';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
@@ -67,7 +74,8 @@ function printHelp(): void {
   console.log(`t3Browse v${APP_VERSION} — Real-Chrome browser tool for AI agents
 
 Usage:
-  t3browse setup [--agents claude,codex,antigravity,opencode|all|detected] [--uninstall]
+  t3browse setup [--agents claude,codex,antigravity,opencode|all|detected] [--tools standard|ultra|granular] [--uninstall]
+  t3browse doctor
   t3browse status
   t3browse daemon [--stop | --restart]
   t3browse mcp [--tools standard|ultra|granular] Start stdio MCP server
@@ -110,6 +118,11 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
   if (cmd === 'setup') {
     getOrCreateToken();
     const remove = Boolean(flags.uninstall);
+    const rawTools = (strFlag(flags.tools) ?? 'standard').toLowerCase();
+    if (rawTools !== 'standard' && rawTools !== 'ultra' && rawTools !== 'granular') {
+      throw new Error(`Invalid --tools profile "${rawTools}". Use: standard | ultra | granular`);
+    }
+    const toolsProfile = rawTools as ToolsProfile;
     const targets = discoverAgentTargets();
     const agentsFlag = strFlag(flags.agents) ?? strFlag(flags.agent);
 
@@ -127,11 +140,13 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
     }
 
     const shimPath = remove ? undefined : installCliShim(process.execPath, binEntryPath);
+    const mcpArgs = buildMcpArgs(binEntryPath, toolsProfile);
 
     console.log(`t3Browse v${APP_VERSION} ${remove ? 'uninstall' : 'setup'}`);
     console.log(`  Token file:   ${getTokenPath()}`);
     console.log(`  Extension ID: ${PINNED_EXTENSION_ID}`);
     console.log(`  Extension:    ${extensionDir}`);
+    if (!remove) console.log(`  Tool profile: ${toolsProfile} (${toolsProfile === 'ultra' ? '2 tools, ~515 tok' : toolsProfile === 'granular' ? '12 tools, ~2.2k tok' : '5 tools, ~1.4k tok'})`);
     if (shimPath) console.log(`  CLI shim:     ${shimPath}`);
     console.log('');
 
@@ -139,7 +154,7 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       console.log('No agent configs auto-detected. Re-run with e.g. `--agents claude,codex,antigravity,opencode` or add this MCP server entry manually:');
     } else {
       for (const target of selected) {
-        const res = installForAgent(target, process.execPath, binEntryPath, remove);
+        const res = installForAgent(target, process.execPath, binEntryPath, remove, toolsProfile);
         console.log(`  ${remove ? 'Removed' : 'Configured'} ${target.label.padEnd(15)} -> ${res.path}${res.changed ? '' : ' (unchanged)'}`);
       }
     }
@@ -151,7 +166,7 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
           {
             [APP_NAME]: {
               command: process.execPath,
-              args: [binEntryPath, 'mcp'],
+              args: mcpArgs,
             },
           },
           null,
@@ -162,8 +177,159 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       console.log('  1. Open Chrome and go to: chrome://extensions');
       console.log('  2. Enable "Developer mode" (top right)');
       console.log(`  3. Click "Load unpacked" and select: ${extensionDir}`);
-      console.log('  4. Optional: add --silent-debugger-extension-api to your Chrome shortcut to also hide Chrome’s passive debugging banner.');
+      console.log('  4. Hybrid Quiet Mode runs reads/DOM actions via chrome.scripting with zero debugging bar (CDP auto-detaches in 5s).');
     }
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const checks: Array<{ level: 'PASS' | 'WARN' | 'FAIL'; name: string; detail: string; fix?: string }> = [];
+    const nodeMajor = Number(process.versions.node.split('.')[0] || 0);
+    checks.push({
+      level: nodeMajor >= 20 ? 'PASS' : 'FAIL',
+      name: 'Node.js runtime',
+      detail: `v${process.versions.node}`,
+      fix: nodeMajor < 20 ? 'Upgrade to Node.js 20+ (22+ recommended).' : undefined,
+    });
+
+    const requiredFiles = [
+      path.join(extensionDir, 'manifest.json'),
+      path.join(extensionDir, 'background.js'),
+      path.join(extensionDir, 'content-ops.js'),
+      path.join(extensionDir, 'runtime-config.js'),
+    ];
+    const missingFiles = requiredFiles.filter((f) => !fs.existsSync(f));
+    const diskHash = readDiskBuildHash(binEntryPath);
+    checks.push({
+      level: missingFiles.length === 0 ? 'PASS' : 'FAIL',
+      name: 'Build artifacts',
+      detail: missingFiles.length === 0 ? `dist/extension complete (hash ${diskHash ?? APP_BUILD_HASH})` : `Missing: ${missingFiles.map((f) => path.basename(f)).join(', ')}`,
+      fix: missingFiles.length > 0 ? 'Run `npm run build`.' : undefined,
+    });
+
+    const token = readToken();
+    let runtimeConfigToken: string | undefined;
+    try {
+      const rcRaw = fs.readFileSync(path.join(extensionDir, 'runtime-config.js'), 'utf8');
+      const m = rcRaw.match(/"token"\s*:\s*"([^"]+)"/);
+      runtimeConfigToken = m?.[1];
+    } catch {
+      // missing
+    }
+    if (!token) {
+      checks.push({
+        level: 'FAIL',
+        name: 'Auth token',
+        detail: `Missing ${getTokenPath()}`,
+        fix: 'Run `npm run build` or `t3browse setup`.',
+      });
+    } else if (runtimeConfigToken && runtimeConfigToken !== token) {
+      checks.push({
+        level: 'FAIL',
+        name: 'Auth token parity',
+        detail: 'Token in ~/.t3browse/token does NOT match dist/extension/runtime-config.js',
+        fix: 'Run `npm run build` and click Reload on t3Browse in chrome://extensions.',
+      });
+    } else {
+      checks.push({
+        level: 'PASS',
+        name: 'Auth token parity',
+        detail: `${getTokenPath()} matches extension runtime-config.js`,
+      });
+    }
+
+    const running = await findRunningDaemon();
+    if (!running) {
+      checks.push({
+        level: 'WARN',
+        name: 'Daemon',
+        detail: 'Not running (auto-starts on first agent tool call)',
+        fix: 'Run `t3browse daemon --restart` to start it immediately.',
+      });
+    } else {
+      const hashStale = Boolean(diskHash && running.buildHash !== diskHash);
+      checks.push({
+        level: hashStale ? 'WARN' : 'PASS',
+        name: 'Daemon',
+        detail: `Running on 127.0.0.1:${running.port} (pid ${running.pid}, hash ${running.buildHash ?? 'legacy'})`,
+        fix: hashStale ? 'Build changed on disk — daemon will auto-reload on next tool call or run `t3browse daemon --restart`.' : undefined,
+      });
+
+      if (running.extensionConnected) {
+        const st = await callDaemonTool(binEntryPath, 'manage', { action: 'status', clientId: 'cli-doctor' }).catch(() => null);
+        const ext = (st?.data as { extension?: ExtensionStatus } | undefined)?.extension;
+        const pausedNote = ext?.paused ? ' [PAUSED]' : '';
+        const protCount = ext?.protectedDomains?.length ?? 0;
+        checks.push({
+          level: ext?.paused ? 'WARN' : 'PASS',
+          name: 'Chrome extension',
+          detail: `Connected (${PINNED_EXTENSION_ID})${pausedNote}, ${protCount} protected domain(s)`,
+          fix: ext?.paused ? 'Click Resume in the t3Browse Chrome toolbar popup to re-enable agent actions.' : undefined,
+        });
+      } else {
+        checks.push({
+          level: 'WARN',
+          name: 'Chrome extension',
+          detail: 'Daemon is running, but Chrome extension is not connected',
+          fix: `Open Chrome -> chrome://extensions -> Load unpacked "${extensionDir}" (or click Reload if already loaded).`,
+        });
+      }
+    }
+
+    const targets = discoverAgentTargets();
+    const detected = targets.filter((t) => t.detected);
+    if (detected.length === 0) {
+      checks.push({
+        level: 'WARN',
+        name: 'Agent MCP configs',
+        detail: 'No supported AI agent config directories detected',
+        fix: 'Run `t3browse setup --agents claude,codex,antigravity,opencode` to configure.',
+      });
+    } else {
+      for (const target of detected) {
+        const info = inspectAgentConfig(target, binEntryPath);
+        if (info.error) {
+          checks.push({
+            level: 'FAIL',
+            name: `Agent: ${target.label}`,
+            detail: `Config parse error in ${target.configPath}: ${info.error}`,
+            fix: `Fix invalid syntax in ${target.configPath}, then re-run \`t3browse setup --agents ${target.id}\`.`,
+          });
+        } else if (!info.configured) {
+          checks.push({
+            level: 'WARN',
+            name: `Agent: ${target.label}`,
+            detail: `Detected (${target.configPath}) but t3browse is not configured`,
+            fix: `Run \`t3browse setup --agents ${target.id}\`.`,
+          });
+        } else if (info.stalePath) {
+          checks.push({
+            level: 'WARN',
+            name: `Agent: ${target.label}`,
+            detail: `Points to different path (${info.binPath}) [profile: ${info.toolsProfile}]`,
+            fix: `Run \`t3browse setup --agents ${target.id} --tools ${info.toolsProfile ?? 'standard'}\` to refresh.`,
+          });
+        } else {
+          checks.push({
+            level: 'PASS',
+            name: `Agent: ${target.label}`,
+            detail: `Configured (${info.toolsProfile} profile) -> ${target.configPath}`,
+          });
+        }
+      }
+    }
+
+    console.log(`t3Browse Doctor (v${APP_VERSION})\n`);
+    let fails = 0;
+    let warns = 0;
+    for (const c of checks) {
+      if (c.level === 'FAIL') fails++;
+      if (c.level === 'WARN') warns++;
+      console.log(`  [${c.level}] ${c.name.padEnd(22)} ${c.detail}`);
+      if (c.fix) console.log(`         Fix: ${c.fix}`);
+    }
+    console.log(`\nSummary: ${checks.length - fails - warns} passed, ${warns} warning(s), ${fails} failure(s)`);
+    if (fails > 0) process.exitCode = 1;
     return;
   }
 

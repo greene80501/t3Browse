@@ -4,6 +4,15 @@ import path from 'node:path';
 import { APP_NAME } from '../shared/config.js';
 
 export type SupportedAgent = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'cursor' | 'claude-desktop';
+export type ToolsProfile = 'standard' | 'ultra' | 'granular';
+
+export interface AgentConfigStatus {
+  configured: boolean;
+  toolsProfile?: string;
+  binPath?: string;
+  stalePath?: boolean;
+  error?: string;
+}
 
 export interface AgentTarget {
   id: SupportedAgent;
@@ -228,13 +237,18 @@ export function patchJsonConfig(
   return JSON.stringify(root, null, 2) + '\n';
 }
 
+export function buildMcpArgs(binEntryPath: string, toolsProfile: ToolsProfile = 'standard'): string[] {
+  return toolsProfile !== 'standard' ? [binEntryPath, 'mcp', '--tools', toolsProfile] : [binEntryPath, 'mcp'];
+}
+
 export function installForAgent(
   target: AgentTarget,
   nodePath: string,
   binEntryPath: string,
   remove = false,
+  toolsProfile: ToolsProfile = 'standard',
 ): { changed: boolean; path: string } {
-  const args = [binEntryPath, 'mcp'];
+  const args = buildMcpArgs(binEntryPath, toolsProfile);
   const exists = fs.existsSync(target.configPath);
   if (remove && !exists) return { changed: false, path: target.configPath };
 
@@ -251,6 +265,71 @@ export function installForAgent(
   fs.mkdirSync(path.dirname(target.configPath), { recursive: true });
   fs.writeFileSync(target.configPath, next, 'utf8');
   return { changed: true, path: target.configPath };
+}
+
+function extractToolsProfileFromArgs(args: string[]): string {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '--tools' && args[i + 1]) return args[i + 1]!;
+    if (a.startsWith('--tools=')) return a.slice('--tools='.length);
+  }
+  return 'standard';
+}
+
+export function inspectAgentConfig(target: AgentTarget, expectedBinPath?: string): AgentConfigStatus {
+  if (!fs.existsSync(target.configPath)) return { configured: false };
+  try {
+    const raw = fs.readFileSync(target.configPath, 'utf8');
+    let args: string[] | undefined;
+
+    if (target.format === 'toml-codex') {
+      const lines = raw.replace(/\r\n/g, '\n').split('\n');
+      let inSection = false;
+      for (const line of lines) {
+        const t = line.trim();
+        if (t === `[mcp_servers.${APP_NAME}]`) {
+          inSection = true;
+          continue;
+        }
+        if (inSection && t.startsWith('[')) break;
+        if (inSection && t.startsWith('args')) {
+          const m = t.match(/args\s*=\s*(\[.*\])/);
+          if (m) {
+            args = JSON.parse(m[1]!) as string[];
+            break;
+          }
+        }
+      }
+      if (!inSection) return { configured: false };
+    } else {
+      const parsed = JSON.parse(stripJsonComments(raw)) as Record<string, unknown>;
+      if (target.format === 'json-mcpServers') {
+        const entry = (parsed.mcpServers as Record<string, { args?: string[] }> | undefined)?.[APP_NAME];
+        if (!entry) return { configured: false };
+        args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+      } else {
+        const entry = (parsed.mcp as Record<string, { command?: string[] }> | undefined)?.[APP_NAME];
+        if (!entry) return { configured: false };
+        args = Array.isArray(entry.command) ? entry.command.slice(1).map(String) : [];
+      }
+    }
+
+    const argList = args ?? [];
+    const binArg = argList.find((a) => /bin\.mjs$/i.test(a));
+    const stalePath = Boolean(
+      expectedBinPath &&
+        binArg &&
+        path.resolve(binArg).toLowerCase() !== path.resolve(expectedBinPath).toLowerCase(),
+    );
+    return {
+      configured: true,
+      toolsProfile: extractToolsProfileFromArgs(argList),
+      binPath: binArg,
+      stalePath,
+    };
+  } catch (err) {
+    return { configured: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export function installCliShim(nodePath: string, binEntryPath: string): string {

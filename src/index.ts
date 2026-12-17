@@ -22,13 +22,18 @@ export {
 } from './shared/config.js';
 export {
   compactDisplayUrl,
+  extractHostname,
   findBestMatchingTab,
   isRestrictedChromeUrl,
+  matchProtectedDomain,
+  normalizeDomainPattern,
   normalizeNavigateUrl,
   normalizeUrlForDiff,
 } from './shared/url-match.js';
 export {
   discoverAgentTargets,
+  inspectAgentConfig,
+  installForAgent,
   patchCodexToml,
   patchJsonConfig,
   stripJsonComments,

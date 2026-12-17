@@ -358,6 +358,16 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
   }
 
+  private reportActivity(label: string, startedAt?: number): void {
+    if (!this.isConnected()) return;
+    this.sendToExtension({
+      type: 'activity',
+      label: label.slice(0, 80),
+      ms: startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined,
+      ts: Date.now(),
+    });
+  }
+
   private waitForExtension(timeoutMs = 35_000): Promise<void> {
     if (this.isConnected()) return Promise.resolve();
     return new Promise((resolve, reject) => {
@@ -819,6 +829,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         `t3Browse daemon v${APP_VERSION} (${APP_BUILD_HASH}) on 127.0.0.1:${this.port}`,
         `Extension: ${extStatus.connected ? `connected (${extStatus.extensionId ?? this.extInfo.extensionId})` : 'NOT CONNECTED (open Chrome with dist/extension loaded)'}`,
         `Mode: ${this.hasScriptingOps() ? `Hybrid Quiet Mode (chrome.scripting default; ${Math.round(this.cdpIdleDetachMs / 1000)}s CDP auto-detach)` : `CDP Mode (${Math.round(this.cdpIdleDetachMs / 1000)}s auto-detach; reload extension for Quiet Mode)`}`,
+        `Safety: ${extStatus.paused ? 'PAUSED (resume in Chrome toolbar popup)' : 'active'} | protected domains: ${extStatus.protectedDomains?.length ?? 0}${extStatus.protectedDomains?.length ? ` (${extStatus.protectedDomains.slice(0, 5).join(', ')})` : ''}`,
         `Active tabs: ${extStatus.ownedTabIds.length} owned, ${extStatus.borrowedTabIds.length} borrowed, ${extStatus.attachedTabIds.length} debugger-attached`,
       ];
       if (extStatus.taskGroups.length > 0) {
@@ -872,23 +883,48 @@ export class T3BrowseDaemon implements ExtensionBridge {
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
 
       if (req.method === 'POST' && url.pathname === '/tool/tabs') {
-        this.sendJson(res, 200, await this.handleTabs(body as unknown as TabsToolInput));
+        const t0 = Date.now();
+        const input = body as unknown as TabsToolInput;
+        const out = await this.handleTabs(input);
+        if (input.action !== 'list') {
+          this.reportActivity(`tabs ${input.action}${input.task ? ` "${input.task}"` : ''}`, t0);
+        }
+        this.sendJson(res, 200, out);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/tool/view') {
-        this.sendJson(res, 200, await this.handleView(body as unknown as ViewToolInput));
+        const t0 = Date.now();
+        const input = body as unknown as ViewToolInput;
+        const out = await this.handleView(input);
+        this.reportActivity(`view ${input.mode ?? 'snapshot'}${input.section ? ` (${input.section})` : ''}`, t0);
+        this.sendJson(res, 200, out);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/tool/act') {
-        this.sendJson(res, 200, await this.handleAct(body as unknown as ActToolInput));
+        const t0 = Date.now();
+        const input = body as unknown as ActToolInput;
+        const out = await this.handleAct(input);
+        const firstAct = input.steps?.[0]?.action ?? input.action ?? 'step';
+        const countNote = input.steps && input.steps.length > 1 ? ` ×${input.steps.length}` : '';
+        this.reportActivity(`act ${firstAct}${countNote}`, t0);
+        this.sendJson(res, 200, out);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/tool/run') {
-        this.sendJson(res, 200, await this.handleRun(body as unknown as RunToolInput));
+        const t0 = Date.now();
+        const out = await this.handleRun(body as unknown as RunToolInput);
+        this.reportActivity('run script', t0);
+        this.sendJson(res, 200, out);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/tool/manage') {
-        this.sendJson(res, 200, await this.handleManage(body as unknown as ManageToolInput));
+        const t0 = Date.now();
+        const input = body as unknown as ManageToolInput;
+        const out = await this.handleManage(input);
+        if (input.action !== 'status') {
+          this.reportActivity(`manage ${input.action}`, t0);
+        }
+        this.sendJson(res, 200, out);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/client/disconnect') {

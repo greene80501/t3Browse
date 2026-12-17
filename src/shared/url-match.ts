@@ -210,3 +210,52 @@ export function normalizeNavigateUrl(url: string): string {
   }
   return `https://${trimmed}`;
 }
+
+/**
+ * Normalizes a user-supplied domain or URL into a clean lowercase host rule (e.g. "chase.com", "mail.google.com").
+ * Strips scheme, path, port, leading "*." or "www.". Returns null for invalid/restricted inputs.
+ */
+export function normalizeDomainPattern(input: string): string | null {
+  const raw = String(input || '').trim().toLowerCase();
+  if (!raw) return null;
+  let cleaned = raw.replace(/^\*\./, '');
+  if (!/^[a-z][a-z0-9+.-]*:\/\//.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
+  try {
+    const u = new URL(cleaned);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
+    if (!host || host.includes(' ') || !/^[a-z0-9.-]+$/.test(host)) return null;
+    return host;
+  } catch {
+    return null;
+  }
+}
+
+export function extractHostname(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.hostname.toLowerCase().replace(/\.+$/, '') || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns the matched protected domain rule if `url` belongs to that domain (exact host or subdomain), else null.
+ */
+export function matchProtectedDomain(url: string, protectedDomains: string[]): string | null {
+  if (!url || !protectedDomains || protectedDomains.length === 0) return null;
+  const host = extractHostname(url);
+  if (!host) return null;
+  for (const rule of protectedDomains) {
+    const norm = normalizeDomainPattern(rule);
+    if (!norm) continue;
+    if (host === norm || host.endsWith('.' + norm)) {
+      return norm;
+    }
+  }
+  return null;
+}

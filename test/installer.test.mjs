@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { patchCodexToml, patchJsonConfig, stripJsonComments } from '../dist/lib.mjs';
+import {
+  inspectAgentConfig,
+  installForAgent,
+  patchCodexToml,
+  patchJsonConfig,
+  stripJsonComments,
+} from '../dist/lib.mjs';
 
 test('stripJsonComments preserves URLs inside strings and strips // and /* */ comments', () => {
   const raw = `{
@@ -61,4 +70,36 @@ test('patchCodexToml adds, updates idempotently, and removes cleanly without tou
   assert.doesNotMatch(removed, /\[mcp_servers\.t3browse\]/);
   assert.match(removed, /\[mcp_servers\.other\]/);
   assert.match(removed, /model = "gpt-5"/);
+});
+
+test('installForAgent supports --tools ultra|standard|granular and inspectAgentConfig detects profile and stale paths', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 't3b-inst-'));
+  const binA = path.join(tmpDir, 'dist', 'bin.mjs');
+  const binB = path.join(tmpDir, 'other', 'bin.mjs');
+  try {
+    const claudeTarget = { id: 'claude', label: 'Claude Code', configPath: path.join(tmpDir, '.claude.json'), format: 'json-mcpServers', detected: true };
+    const codexTarget = { id: 'codex', label: 'Codex', configPath: path.join(tmpDir, 'config.toml'), format: 'toml-codex', detected: true };
+    const ocTarget = { id: 'opencode', label: 'OpenCode', configPath: path.join(tmpDir, 'opencode.json'), format: 'json-opencode', detected: true };
+
+    installForAgent(claudeTarget, process.execPath, binA, false, 'ultra');
+    installForAgent(codexTarget, process.execPath, binA, false, 'granular');
+    installForAgent(ocTarget, process.execPath, binA, false, 'standard');
+
+    const cInfo = inspectAgentConfig(claudeTarget, binA);
+    assert.equal(cInfo.configured, true);
+    assert.equal(cInfo.toolsProfile, 'ultra');
+    assert.equal(cInfo.stalePath, false);
+
+    const xInfo = inspectAgentConfig(codexTarget, binA);
+    assert.equal(xInfo.configured, true);
+    assert.equal(xInfo.toolsProfile, 'granular');
+    assert.equal(xInfo.stalePath, false);
+
+    const oInfo = inspectAgentConfig(ocTarget, binB);
+    assert.equal(oInfo.configured, true);
+    assert.equal(oInfo.toolsProfile, 'standard');
+    assert.equal(oInfo.stalePath, true, 'must flag stale bin.mjs path when repo moved');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

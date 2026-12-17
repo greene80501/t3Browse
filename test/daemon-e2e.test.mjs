@@ -1363,3 +1363,76 @@ test('Hybrid Quiet Mode runs reading, active screenshots, navigation, and DOM ac
     await daemon.stop();
   }
 });
+
+test('daemon reports live activity messages over WS and surfaces safety status & protected tab labels', async () => {
+  const token = 'e'.repeat(64);
+  const daemon = new T3BrowseDaemon({ token, writeStateFile: false, daemonIdleShutdownMs: 0 });
+  const port = await daemon.start(0);
+  const ext = new MockChromeExtension(port, token);
+  const activities = [];
+
+  await ext.connect();
+  ext.ws.on('message', (raw) => {
+    const m = JSON.parse(raw.toString('utf8'));
+    if (m.type === 'activity') activities.push(m);
+  });
+
+  // Patch mock status & tabs.list to expose paused + protected domain metadata
+  const origHandle = ext.handleRequest.bind(ext);
+  ext.handleRequest = (req) => {
+    if (req.method === 'status') {
+      ext.ws.send(
+        JSON.stringify({
+          type: 'response',
+          id: req.id,
+          ok: true,
+          result: {
+            connected: true,
+            extensionId: PINNED_EXTENSION_ID,
+            paused: true,
+            protectedDomains: ['chase.com', '1password.com'],
+            attachedTabIds: [],
+            ownedTabIds: [],
+            borrowedTabIds: [],
+            taskGroups: [],
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === 'tabs.list') {
+      const list = Array.from(ext.tabs.values()).map((t) => ({ ...t, protected: t.tabId === 10 }));
+      ext.ws.send(JSON.stringify({ type: 'response', id: req.id, ok: true, result: list }));
+      return;
+    }
+    origHandle(req);
+  };
+
+  try {
+    const post = async (endpoint, body) => {
+      const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return res.json();
+    };
+
+    const st = await post('/tool/manage', { action: 'status', clientId: 'a1' });
+    assert.match(st.text, /Safety: PAUSED/);
+    assert.match(st.text, /protected domains: 2 \(chase\.com, 1password\.com\)/);
+
+    const listed = await post('/tool/tabs', { action: 'list', clientId: 'a1' });
+    assert.match(listed.text, /\[active,.*protected\]/);
+
+    await post('/tool/tabs', { action: 'open', url: 'https://example.com', task: 'Demo', clientId: 'a1' });
+    await post('/tool/view', { mode: 'outline', clientId: 'a1' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.ok(activities.some((a) => a.label.includes('tabs open "Demo"')), 'must emit tabs activity to extension');
+    assert.ok(activities.some((a) => a.label.includes('view outline') && typeof a.ms === 'number'), 'must emit view activity with latency');
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});

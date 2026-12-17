@@ -3190,6 +3190,7 @@ export class BrowserEngine {
         else if (t.ownership === 'borrowed') flags.push('user-tab:attached');
         if (t.groupTitle && t.ownership !== 'owned') flags.push(`group:"${t.groupTitle}"`);
         if (t.attached && t.ownership === 'user') flags.push('attached');
+        if (t.protected) flags.push('protected');
         const flagStr = flags.length ? ` [${flags.join(', ')}]` : '';
         const title = (t.title || '(untitled)').replace(/\s+/g, ' ').slice(0, 70);
         return `#${t.tabId}${flagStr} ${title} — ${compactDisplayUrl(t.url)}`;
