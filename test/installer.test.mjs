@@ -99,6 +99,17 @@ test('installForAgent supports --tools ultra|standard|granular and inspectAgentC
     assert.equal(oInfo.configured, true);
     assert.equal(oInfo.toolsProfile, 'standard');
     assert.equal(oInfo.stalePath, true, 'must flag stale bin.mjs path when repo moved');
+
+    // When sibling dist/mcp.mjs exists, installForAgent picks the thin mcp.mjs entrypoint and inspectAgentConfig accepts it as non-stale
+    fs.mkdirSync(path.dirname(binA), { recursive: true });
+    fs.writeFileSync(path.join(path.dirname(binA), 'mcp.mjs'), '// thin mcp\n', 'utf8');
+    installForAgent(claudeTarget, process.execPath, binA, false, 'standard');
+    const thinInfo = inspectAgentConfig(claudeTarget, binA);
+    assert.equal(thinInfo.configured, true);
+    assert.match(thinInfo.binPath, /mcp\.mjs$/);
+    assert.equal(thinInfo.stalePath, false, 'sibling mcp.mjs must be treated as current');
+    const movedThinInfo = inspectAgentConfig(claudeTarget, binB);
+    assert.equal(movedThinInfo.stalePath, true, 'moved mcp.mjs must be flagged stale');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

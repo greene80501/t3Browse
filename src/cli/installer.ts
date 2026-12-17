@@ -237,7 +237,17 @@ export function patchJsonConfig(
   return JSON.stringify(root, null, 2) + '\n';
 }
 
+export function resolveMcpEntryPath(binEntryPath: string): string | null {
+  if (/mcp\.mjs$/i.test(binEntryPath)) return binEntryPath;
+  const siblingMcp = path.join(path.dirname(binEntryPath), 'mcp.mjs');
+  return fs.existsSync(siblingMcp) ? siblingMcp : null;
+}
+
 export function buildMcpArgs(binEntryPath: string, toolsProfile: ToolsProfile = 'standard'): string[] {
+  const mcpEntry = resolveMcpEntryPath(binEntryPath);
+  if (mcpEntry) {
+    return toolsProfile !== 'standard' ? [mcpEntry, '--tools', toolsProfile] : [mcpEntry];
+  }
   return toolsProfile !== 'standard' ? [binEntryPath, 'mcp', '--tools', toolsProfile] : [binEntryPath, 'mcp'];
 }
 
@@ -315,11 +325,17 @@ export function inspectAgentConfig(target: AgentTarget, expectedBinPath?: string
     }
 
     const argList = args ?? [];
-    const binArg = argList.find((a) => /bin\.mjs$/i.test(a));
+    const binArg = argList.find((a) => /(?:bin|mcp)\.mjs$/i.test(a));
+    const validTargets = expectedBinPath
+      ? new Set([
+          path.resolve(expectedBinPath).toLowerCase(),
+          path.resolve(path.dirname(expectedBinPath), 'mcp.mjs').toLowerCase(),
+        ])
+      : null;
     const stalePath = Boolean(
-      expectedBinPath &&
+      validTargets &&
         binArg &&
-        path.resolve(binArg).toLowerCase() !== path.resolve(expectedBinPath).toLowerCase(),
+        !validTargets.has(path.resolve(binArg).toLowerCase()),
     );
     return {
       configured: true,

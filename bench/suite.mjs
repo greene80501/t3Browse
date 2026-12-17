@@ -11,6 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).version;
 const binPath = path.join(repoRoot, 'dist', 'bin.mjs');
+const mcpBinPath = path.join(repoRoot, 'dist', 'mcp.mjs');
 const resultsDir = path.join(__dirname, 'results');
 const latestPath = path.join(resultsDir, 'latest.json');
 
@@ -61,7 +62,14 @@ function startHttp(handler, host = '127.0.0.1') {
 }
 
 async function measureMcpProfile(mode) {
-  const args = mode === 'standard' ? [binPath, 'mcp'] : [binPath, 'mcp', '--tools', mode];
+  const useThinMcp = fs.existsSync(mcpBinPath);
+  const args = useThinMcp
+    ? mode === 'standard'
+      ? [mcpBinPath]
+      : [mcpBinPath, '--tools', mode]
+    : mode === 'standard'
+      ? [binPath, 'mcp']
+      : [binPath, 'mcp', '--tools', mode];
   const t0 = performance.now();
   const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
   const responses = [];

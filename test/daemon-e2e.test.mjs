@@ -2170,3 +2170,51 @@ test('act pre-arms dialog steps in either order ([dialog, click] and [click, dia
     await daemon.stop();
   }
 });
+
+test('standalone lightweight dist/mcp.mjs entrypoint boots cleanly and is <15% the size of dist/bin.mjs', async () => {
+  const mcpPath = path.resolve(__dirname, '..', 'dist', 'mcp.mjs');
+  assert.equal(fs.existsSync(mcpPath), true, 'dist/mcp.mjs must exist after build');
+  const binSize = fs.statSync(binPath).size;
+  const mcpSize = fs.statSync(mcpPath).size;
+  assert.ok(mcpSize < binSize * 0.15, `expected dist/mcp.mjs (${mcpSize}B) < 15% of dist/bin.mjs (${binSize}B)`);
+
+  const child = spawn(process.execPath, [mcpPath, '--tools', 'ultra'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const responses = [];
+  let buf = '';
+  child.stdout.on('data', (c) => {
+    buf += c.toString('utf8');
+    const lines = buf.split('\n');
+    buf = lines.pop() || '';
+    for (const l of lines) if (l.trim()) responses.push(JSON.parse(l));
+  });
+  const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
+  const wait = async (id) => {
+    const end = Date.now() + 5000;
+    while (Date.now() < end) {
+      const hit = responses.find((r) => r.id === id);
+      if (hit) return hit;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error(`timeout waiting for id=${id}`);
+  };
+  try {
+    send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'thin-test', version: '1.0' } },
+    });
+    const init = await wait(1);
+    assert.equal(init.result.serverInfo.name, 't3browse');
+    send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    const list = await wait(2);
+    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['run', 'tabs']);
+  } finally {
+    child.stdin.end();
+    await Promise.race([
+      new Promise((r) => child.on('exit', r)),
+      new Promise((r) => setTimeout(() => { child.kill(); r(); }, 1000)),
+    ]);
+  }
+});

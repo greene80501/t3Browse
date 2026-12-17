@@ -215,6 +215,22 @@ async function main() {
     define: buildDefine,
   });
 
+  // Thin standalone MCP stdio entrypoint (no daemon, ws, BrowserEngine, or content-ops bundle -> faster cold start!)
+  await esbuild.build({
+    entryPoints: [path.join(rootDir, 'src', 'mcp-bin.ts')],
+    outfile: path.join(distDir, 'mcp.mjs'),
+    bundle: true,
+    minify: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node22',
+    packages: 'external',
+    sourcemap: false,
+    define: {
+      __T3BROWSE_BUILD_HASH__: JSON.stringify(buildHash),
+    },
+  });
+
   await esbuild.build({
     entryPoints: [path.join(rootDir, 'src', 'index.ts')],
     outfile: path.join(distDir, 'lib.mjs'),
