@@ -131,7 +131,7 @@ async function main() {
 
     const snap = await daemon.handleView({ tabId, mode: 'snapshot' });
     assert.match(snap.text, /Save Note/);
-    assert.match(snap.text, new RegExp(`<iframe "127\\.0\\.0\\.1:${iframeSrv.port}"`));
+    assert.match(snap.text, new RegExp(`<iframe "http://127\\.0\\.0\\.1:${iframeSrv.port}/"`));
     assert.match(snap.text, /Apply Code/);
 
     // Extract iframe refs for Promo code input and Apply Code button

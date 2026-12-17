@@ -1111,21 +1111,26 @@ async function runScriptingOp(
 
   const target: chrome.scripting.InjectionTarget =
     typeof frameId === 'number' && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
+  const safeArgs: Record<string, unknown> = args
+    ? (JSON.parse(JSON.stringify(args)) as Record<string, unknown>)
+    : {};
 
   const invoke = async (): Promise<{ loaded: boolean; value?: unknown; error?: string }> => {
     const res = await chrome.scripting.executeScript({
       target,
       world: 'ISOLATED',
-      func: (opName: string, opArgs: Record<string, unknown> | undefined) => {
+      func: (opName: string, opArgs: Record<string, unknown>) => {
         const fn = (globalThis as unknown as { __t3bRunOp?: (o: string, a?: Record<string, unknown>) => unknown }).__t3bRunOp;
         if (typeof fn !== 'function') return { loaded: false };
         try {
-          return { loaded: true, value: fn(opName, opArgs) };
+          const rawVal = fn(opName, opArgs);
+          const safeVal = rawVal === undefined ? null : JSON.parse(JSON.stringify(rawVal));
+          return { loaded: true, value: safeVal };
         } catch (err) {
           return { loaded: true, error: err instanceof Error ? err.message : String(err) };
         }
       },
-      args: [op, args],
+      args: [op, safeArgs],
     });
     const first = res?.[0]?.result as { loaded: boolean; value?: unknown; error?: string } | undefined;
     return first ?? { loaded: false };
@@ -1173,10 +1178,15 @@ async function captureVisibleTabQuiet(params: Record<string, unknown>): Promise<
   const maxDim = Math.max(200, Math.min(Number(params.maxDim ?? 1280), 4096));
   const mimeType = format === 'png' ? 'image/png' : 'image/jpeg';
 
-  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-    format,
-    ...(quality !== undefined ? { quality } : {}),
-  });
+  let dataUrl: string;
+  try {
+    dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format,
+      ...(quality !== undefined ? { quality } : {}),
+    });
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : 'capture_failed' };
+  }
   const commaIdx = dataUrl.indexOf(',');
   if (commaIdx < 0) return { ok: false, reason: 'invalid_data_url' };
   let base64 = dataUrl.slice(commaIdx + 1);
