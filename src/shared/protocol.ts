@@ -54,10 +54,22 @@ export interface ExtensionStatus {
   paused?: boolean;
   protectedDomains?: string[];
   lastAction?: LastActionInfo | null;
+  actionLog?: LastActionInfo[];
   attachedTabIds: number[];
   ownedTabIds: number[];
   borrowedTabIds: number[];
   taskGroups: TaskGroupSummary[];
+}
+
+export interface SafetyStateResponse {
+  ok: boolean;
+  paused: boolean;
+  protectedDomains: string[];
+  domain?: string;
+  added?: string[];
+  removed?: string;
+  lastAction?: LastActionInfo | null;
+  actionLog?: LastActionInfo[];
 }
 
 // ── Extension <-> Daemon WebSocket Wire Protocol ───────────────────────────
@@ -97,6 +109,11 @@ export type ExtMethod =
   | 'debugger.detach'
   | 'debugger.send'
   | 'window.resize'
+  | 'safety.get'
+  | 'safety.setPaused'
+  | 'safety.addProtected'
+  | 'safety.removeProtected'
+  | 'safety.applyPresets'
   | 'status';
 
 export interface DaemonToExtRequest {

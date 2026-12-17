@@ -243,6 +243,18 @@ export function extractHostname(url: string): string | null {
   }
 }
 
+export const PROTECTED_DOMAIN_PRESETS: readonly string[] = [
+  '1password.com',
+  'bitwarden.com',
+  'chase.com',
+  'bankofamerica.com',
+  'wellsfargo.com',
+  'paypal.com',
+  'venmo.com',
+  'coinbase.com',
+  'robinhood.com',
+];
+
 /**
  * Returns the matched protected domain rule if `url` belongs to that domain (exact host or subdomain), else null.
  */

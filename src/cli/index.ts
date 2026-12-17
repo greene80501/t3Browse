@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  callDaemonSafety,
   callDaemonTool,
   ensureDaemonRunning,
   findRunningDaemon,
@@ -77,6 +78,8 @@ Usage:
   t3browse setup [--agents claude,codex,antigravity,opencode|all|detected] [--tools standard|ultra|granular] [--uninstall]
   t3browse doctor
   t3browse status
+  t3browse pause | resume
+  t3browse protect [list | add <domain> | remove <domain> | preset]
   t3browse daemon [--stop | --restart]
   t3browse mcp [--tools standard|ultra|granular] Start stdio MCP server
 
@@ -343,6 +346,61 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
     const res = await callDaemonTool(binEntryPath, 'manage', { action: 'status', clientId: 'cli' });
     console.log(res.text);
     return;
+  }
+
+  if (cmd === 'pause') {
+    const res = await callDaemonSafety(binEntryPath, 'pause', 'POST', { paused: true });
+    console.log(res.paused ? 't3Browse PAUSED. All agent browser actions are now blocked (run `t3browse resume` to allow again).' : 't3Browse active.');
+    return;
+  }
+
+  if (cmd === 'resume') {
+    const res = await callDaemonSafety(binEntryPath, 'pause', 'POST', { paused: false });
+    console.log(!res.paused ? 't3Browse RESUMED. Agents can control non-protected tabs again.' : 't3Browse is still paused.');
+    return;
+  }
+
+  if (cmd === 'protect') {
+    const sub = (positional[0] ?? 'list').toLowerCase();
+    if (sub === 'list') {
+      const res = await callDaemonSafety(binEntryPath, 'status', 'GET');
+      if (res.protectedDomains.length === 0) {
+        console.log('Protected domains: (none). Run `t3browse protect preset` to protect common banking & password-manager sites.');
+      } else {
+        console.log(`Protected domains (${res.protectedDomains.length}):`);
+        for (const d of res.protectedDomains) console.log(`  - ${d}`);
+      }
+      return;
+    }
+    if (sub === 'preset' || sub === 'presets') {
+      const res = await callDaemonSafety(binEntryPath, 'protect', 'POST', { op: 'preset' });
+      const added = res.added ?? [];
+      console.log(
+        added.length > 0
+          ? `Added ${added.length} preset domain(s): ${added.join(', ')}\nTotal protected: ${res.protectedDomains.length}`
+          : `All preset domains are already protected (${res.protectedDomains.length} total).`,
+      );
+      return;
+    }
+    if (sub === 'add') {
+      const domain = positional[1];
+      if (!domain) throw new Error('Usage: t3browse protect add <domain>');
+      const res = await callDaemonSafety(binEntryPath, 'protect', 'POST', { op: 'add', domain });
+      console.log(`Protected "${res.domain ?? domain}" (${res.protectedDomains.length} total: ${res.protectedDomains.join(', ')})`);
+      return;
+    }
+    if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
+      const domain = positional[1];
+      if (!domain) throw new Error('Usage: t3browse protect remove <domain>');
+      const res = await callDaemonSafety(binEntryPath, 'protect', 'POST', { op: 'remove', domain });
+      console.log(
+        res.removed
+          ? `Removed "${res.removed}" from protected domains (${res.protectedDomains.length} remaining).`
+          : `"${domain}" was not in protected domains (${res.protectedDomains.length} total).`,
+      );
+      return;
+    }
+    throw new Error(`Unknown protect subcommand "${sub}". Use: list | add <domain> | remove <domain> | preset`);
   }
 
   if (cmd === 'daemon-stop' || (cmd === 'daemon' && flags.stop)) {

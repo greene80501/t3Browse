@@ -628,9 +628,102 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: 245px;
+        max-width: 224px;
         font-family: var(--font-mono);
         font-size: 10px;
+      }
+
+      .footer-trigger {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 4px;
+        margin: -2px -4px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--fg-subtle);
+        cursor: pointer;
+        text-align: left;
+        transition: background-color 110ms ease, color 110ms ease;
+      }
+
+      .footer-trigger:hover {
+        background: var(--surface-hover);
+        color: var(--fg);
+      }
+
+      .footer-chevron {
+        width: 11px;
+        height: 11px;
+        flex-shrink: 0;
+        transition: transform 150ms ease;
+      }
+
+      .footer-trigger.open .footer-chevron {
+        transform: rotate(180deg);
+      }
+
+      .activity-drawer {
+        border-top: 1px solid var(--border);
+        background: var(--bg);
+        padding: 6px 10px 8px;
+      }
+
+      .activity-drawer-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--fg-subtle);
+        margin-bottom: 5px;
+      }
+
+      .activity-list {
+        max-height: 136px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .activity-list::-webkit-scrollbar {
+        width: 4px;
+      }
+
+      .activity-list::-webkit-scrollbar-thumb {
+        background: var(--border-strong);
+        border-radius: 999px;
+      }
+
+      .activity-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 3px 6px;
+        border-radius: 5px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        font-family: var(--font-mono);
+        font-size: 10px;
+      }
+
+      .activity-label {
+        color: var(--fg);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+
+      .activity-meta {
+        color: var(--fg-subtle);
+        white-space: nowrap;
+        flex-shrink: 0;
+        font-variant-numeric: tabular-nums;
       }
 
       /* Footer buttons (T3 control geometry: 8px radius, crisp borders) */
@@ -782,8 +875,9 @@
       <section class="section" id="protectedSection">
         <div class="section-head">
           <span>Protected sites</span>
-          <div style="display:flex;align-items:center;gap:6px">
+          <div style="display:flex;align-items:center;gap:5px">
             <span class="section-count" id="protectedCount">0</span>
+            <button id="applyPresetsBtn" class="mini-btn" title="Add banking &amp; password-manager presets">Presets</button>
             <button id="toggleAddDomainBtn" class="mini-btn" title="Add a protected domain">+ Add</button>
           </div>
         </div>
@@ -815,8 +909,21 @@
       </section>
     </main>
 
+    <section id="activityDrawer" class="activity-drawer" style="display:none">
+      <div class="activity-drawer-head">
+        <span>Recent activity</span>
+        <span id="activityCount">0</span>
+      </div>
+      <div id="activityList" class="activity-list"></div>
+    </section>
+
     <footer class="footer">
-      <span id="footerHint" class="footer-activity">Quiet Mode · auto-cleanup</span>
+      <button id="activityToggleBtn" type="button" class="footer-trigger" title="Toggle recent activity log (last 10)">
+        <span id="footerHint" class="footer-activity">Quiet Mode · auto-cleanup</span>
+        <svg class="footer-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m18 15-6-6-6 6"/>
+        </svg>
+      </button>
       <span class="agents-dots">MCP · CLI</span>
     </footer>
 

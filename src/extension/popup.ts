@@ -36,6 +36,7 @@ interface PopupStatus {
   paused?: boolean;
   protectedDomains?: string[];
   lastAction?: LastActionItem | null;
+  actionLog?: LastActionItem[];
   ownedTabIds: number[];
   borrowedTabIds: number[];
   attachedTabIds: number[];
@@ -71,6 +72,7 @@ const protectCurrentBtn = document.getElementById('protectCurrentBtn') as HTMLBu
 const protectCurrentLabel = document.getElementById('protectCurrentLabel')!;
 const protectedCountEl = document.getElementById('protectedCount')!;
 const protectedListEl = document.getElementById('protectedList')!;
+const applyPresetsBtn = document.getElementById('applyPresetsBtn') as HTMLButtonElement;
 const toggleAddDomainBtn = document.getElementById('toggleAddDomainBtn') as HTMLButtonElement;
 const addDomainForm = document.getElementById('addDomainForm') as HTMLFormElement;
 const domainInput = document.getElementById('domainInput') as HTMLInputElement;
@@ -79,6 +81,10 @@ const pauseIcon = document.getElementById('pauseIcon')!;
 const pausedBanner = document.getElementById('pausedBanner')!;
 const resumeBtn = document.getElementById('resumeBtn') as HTMLButtonElement;
 const footerHint = document.getElementById('footerHint')!;
+const activityToggleBtn = document.getElementById('activityToggleBtn') as HTMLButtonElement;
+const activityDrawer = document.getElementById('activityDrawer')!;
+const activityCountEl = document.getElementById('activityCount')!;
+const activityListEl = document.getElementById('activityList')!;
 const detachBtn = document.getElementById('detachBtn') as HTMLButtonElement;
 const closeOwnedBtn = document.getElementById('closeOwnedBtn') as HTMLButtonElement;
 const reconnectBtn = document.getElementById('reconnectBtn') as HTMLButtonElement;
@@ -86,6 +92,7 @@ const reconnectBtn = document.getElementById('reconnectBtn') as HTMLButtonElemen
 let latestPaused = false;
 let latestActiveDomain: string | null = null;
 let latestActiveProtectedRule: string | null = null;
+let activityDrawerOpen = false;
 
 function formatAge(ts: number): string {
   const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -99,7 +106,7 @@ function formatAge(ts: number): string {
 function renderProtectedDomains(domains: string[]): void {
   protectedCountEl.textContent = String(domains.length);
   if (domains.length === 0) {
-    protectedListEl.innerHTML = `<span class="protect-empty">No blocked domains — agents can use normal sites</span>`;
+    protectedListEl.innerHTML = `<span class="protect-empty">No blocked domains — click Presets or + Add</span>`;
     return;
   }
   protectedListEl.innerHTML = domains
@@ -107,6 +114,27 @@ function renderProtectedDomains(domains: string[]): void {
       (d) =>
         `<span class="domain-chip">${escapeHtml(d)}<button type="button" data-remove-domain="${escapeHtml(d)}" title="Unprotect ${escapeHtml(d)}">&times;</button></span>`,
     )
+    .join('');
+}
+
+function renderActivityLog(entries: LastActionItem[]): void {
+  activityCountEl.textContent = String(entries.length);
+  activityDrawer.style.display = activityDrawerOpen ? 'block' : 'none';
+  activityToggleBtn.classList.toggle('open', activityDrawerOpen);
+  if (entries.length === 0) {
+    activityListEl.innerHTML = `<span class="protect-empty">No agent actions recorded yet</span>`;
+    return;
+  }
+  activityListEl.innerHTML = entries
+    .map((entry) => {
+      const msPart = typeof entry.ms === 'number' ? `${entry.ms}ms · ` : '';
+      return `
+        <div class="activity-row">
+          <span class="activity-label" title="${escapeHtml(entry.label)}">${escapeHtml(entry.label)}</span>
+          <span class="activity-meta">${escapeHtml(msPart + formatAge(entry.ts))}</span>
+        </div>
+      `;
+    })
     .join('');
 }
 
@@ -234,6 +262,7 @@ async function refresh(): Promise<void> {
   }
 
   renderProtectedDomains(status.protectedDomains ?? []);
+  renderActivityLog(status.actionLog ?? (status.lastAction ? [status.lastAction] : []));
 
   const ownedCount = status.ownedTabIds?.length ?? 0;
   const borrowedCount = status.borrowedTabIds?.length ?? 0;
@@ -336,6 +365,17 @@ protectCurrentBtn.addEventListener('click', async () => {
     await chrome.runtime.sendMessage({ type: 'popup:add_protected', domain: latestActiveDomain });
   }
   await refresh();
+});
+
+applyPresetsBtn.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'popup:apply_presets' });
+  await refresh();
+});
+
+activityToggleBtn.addEventListener('click', () => {
+  activityDrawerOpen = !activityDrawerOpen;
+  activityDrawer.style.display = activityDrawerOpen ? 'block' : 'none';
+  activityToggleBtn.classList.toggle('open', activityDrawerOpen);
 });
 
 toggleAddDomainBtn.addEventListener('click', () => {

@@ -12,7 +12,7 @@ import {
   getOrCreateToken,
   readDaemonState,
 } from '../shared/config.js';
-import type { ToolResult } from '../shared/protocol.js';
+import type { SafetyStateResponse, ToolResult } from '../shared/protocol.js';
 
 export interface DaemonHealth {
   ok: boolean;
@@ -229,6 +229,42 @@ export async function callDaemonTool(
     }
   }
   throw new Error('Daemon request failed after retry');
+}
+
+export async function callDaemonSafety(
+  binEntryPath: string,
+  endpoint: 'status' | 'pause' | 'protect',
+  method: 'GET' | 'POST',
+  payload?: Record<string, unknown>,
+): Promise<SafetyStateResponse> {
+  const token = getOrCreateToken();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const daemon = await ensureDaemonRunning(binEntryPath);
+    try {
+      const res = await fetch(`http://127.0.0.1:${daemon.port}/safety/${endpoint}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(method === 'POST' ? { body: JSON.stringify(payload ?? {}) } : {}),
+      });
+
+      const data = (await res.json()) as SafetyStateResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || `Daemon safety request failed (${res.status})`);
+      }
+      return data;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt === 0 && /fetch failed|ECONNREFUSED|ECONNRESET|socket/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 150));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Daemon safety request failed after retry');
 }
 
 export async function notifyClientDisconnect(port: number, clientId: string): Promise<void> {

@@ -1938,3 +1938,149 @@ test('Push 3 primitives: storage set (localStorage/cookies with redaction) and C
     await daemon.stop();
   }
 });
+
+test('Push 4 safety controls: human-only /safety/* endpoints, presets, last-10 actionLog cap, and zero MCP/sandbox exposure', async () => {
+  const token = '3'.repeat(64);
+  const daemon = new T3BrowseDaemon({ token, writeStateFile: false, daemonIdleShutdownMs: 0 });
+  const port = await daemon.start(0);
+
+  let paused = false;
+  let protectedDomains = [];
+  let actionLog = [];
+
+  const ext = new MockChromeExtension(port, token);
+  ext.connect = () =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`, {
+        headers: { Origin: `chrome-extension://${PINNED_EXTENSION_ID}` },
+      });
+      ext.ws = ws;
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'hello', token, extensionId: PINNED_EXTENSION_ID, version: '0.1.0' }));
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'hello_ack') {
+          resolve();
+          return;
+        }
+        if (msg.type === 'activity') {
+          actionLog = [{ label: msg.label, ms: msg.ms, ts: msg.ts }, ...actionLog].slice(0, 10);
+          return;
+        }
+        if (msg.type === 'request') {
+          const p = msg.params || {};
+          if (msg.method === 'safety.get') {
+            ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: { ok: true, paused, protectedDomains: [...protectedDomains], actionLog: [...actionLog] } }));
+            return;
+          }
+          if (msg.method === 'safety.setPaused') {
+            paused = Boolean(p.paused);
+            ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: { ok: true, paused, protectedDomains: [...protectedDomains] } }));
+            return;
+          }
+          if (msg.method === 'safety.addProtected') {
+            const norm = String(p.domain || '').toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+            if (!protectedDomains.includes(norm)) protectedDomains = [...protectedDomains, norm].sort();
+            ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: { ok: true, domain: norm, added: [norm], paused, protectedDomains: [...protectedDomains] } }));
+            return;
+          }
+          if (msg.method === 'safety.removeProtected') {
+            const target = String(p.domain || '').toLowerCase();
+            const existed = protectedDomains.includes(target);
+            protectedDomains = protectedDomains.filter((d) => d !== target);
+            ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: { ok: true, removed: existed ? target : undefined, paused, protectedDomains: [...protectedDomains] } }));
+            return;
+          }
+          if (msg.method === 'safety.applyPresets') {
+            const presets = ['1password.com', 'bitwarden.com', 'chase.com'];
+            const added = presets.filter((d) => !protectedDomains.includes(d));
+            protectedDomains = Array.from(new Set([...protectedDomains, ...presets])).sort();
+            ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: true, result: { ok: true, added, paused, protectedDomains: [...protectedDomains] } }));
+            return;
+          }
+          ext.handleRequest(msg);
+        }
+      });
+      ws.on('error', reject);
+    });
+
+  const api = async (pathStr, method = 'GET', body, extraHeaders = {}) => {
+    const res = await fetch(`http://127.0.0.1:${port}${pathStr}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        ...extraHeaders,
+      },
+      ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+    });
+    return { status: res.status, json: await res.json() };
+  };
+
+  try {
+    await ext.connect();
+
+    // 1. Auth & browser Origin enforcement on /safety/*
+    const noAuth = await fetch(`http://127.0.0.1:${port}/safety/status`);
+    assert.equal(noAuth.status, 401);
+    const badOrigin = await api('/safety/status', 'GET', undefined, { Origin: 'https://evil.example' });
+    assert.equal(badOrigin.status, 403);
+
+    // 2. Human CLI /safety/pause & /safety/protect flow
+    const pausedRes = await api('/safety/pause', 'POST', { paused: true });
+    assert.equal(pausedRes.status, 200);
+    assert.equal(pausedRes.json.paused, true);
+
+    const addRes = await api('/safety/protect', 'POST', { op: 'add', domain: 'mybank.example' });
+    assert.equal(addRes.status, 200);
+    assert.ok(addRes.json.protectedDomains.includes('mybank.example'));
+
+    const presetRes = await api('/safety/protect', 'POST', { op: 'preset' });
+    assert.equal(presetRes.status, 200);
+    assert.ok(presetRes.json.protectedDomains.includes('chase.com'));
+    assert.ok(presetRes.json.protectedDomains.includes('1password.com'));
+
+    const rmRes = await api('/safety/protect', 'POST', { op: 'remove', domain: 'mybank.example' });
+    assert.equal(rmRes.status, 200);
+    assert.equal(rmRes.json.removed, 'mybank.example');
+    assert.equal(rmRes.json.protectedDomains.includes('mybank.example'), false);
+
+    const resumedRes = await api('/safety/pause', 'POST', { paused: false });
+    assert.equal(resumedRes.status, 200);
+    assert.equal(resumedRes.json.paused, false);
+
+    // 3. Emit 12 tool actions -> rolling actionLog caps cleanly at 10 newest entries
+    const opened = await api('/tool/tabs', 'POST', { action: 'open', url: 'https://example.com', task: 'Audit' });
+    const tabId = opened.json.tabId;
+    for (let i = 0; i < 12; i++) {
+      await api('/tool/view', 'POST', { tabId, mode: 'outline' });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    const statusAfter = await api('/safety/status');
+    assert.equal(statusAfter.json.actionLog.length, 10, 'actionLog must cap at 10 entries');
+    assert.match(statusAfter.json.actionLog[0].label, /view outline/);
+
+    // 4. Security boundary: MCP tools (all profiles) & run sandbox MUST NOT expose pause/resume/protect controls
+    for (const profile of ['standard', 'ultra', 'granular']) {
+      const mcp = await queryMcpTools(['--tools', profile]);
+      const tools = mcp.listRes.result.tools;
+      const toolNames = tools.map((t) => t.name);
+      assert.equal(toolNames.some((n) => /pause|resume|protect|safety/i.test(n)), false, `MCP ${profile} must not expose safety tools`);
+      const manageTool = tools.find((t) => t.name === 'manage');
+      if (manageTool) {
+        const manageActions = manageTool.inputSchema?.properties?.action?.enum ?? [];
+        assert.equal(manageActions.some((a) => /pause|resume|protect|safety/i.test(a)), false);
+      }
+    }
+
+    const sandboxKeys = await daemon.handleRun({
+      tabId,
+      code: 'return { page: Object.keys(page), tabs: Object.keys(tabs) };',
+    });
+    assert.doesNotMatch(sandboxKeys.text, /pause|resume|protect|safety/i);
+  } finally {
+    ext.close();
+    await daemon.stop();
+  }
+});

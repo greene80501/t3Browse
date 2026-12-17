@@ -27,6 +27,7 @@ import type {
   ExtToDaemonMessage,
   ManageToolInput,
   RunToolInput,
+  SafetyStateResponse,
   TabsToolInput,
   ToolResult,
   ViewToolInput,
@@ -848,7 +849,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         `t3Browse daemon v${APP_VERSION} (${APP_BUILD_HASH}) on 127.0.0.1:${this.port}`,
         `Extension: ${extStatus.connected ? `connected (${extStatus.extensionId ?? this.extInfo.extensionId})` : 'NOT CONNECTED (open Chrome with dist/extension loaded)'}`,
         `Mode: ${this.hasScriptingOps() ? `Hybrid Quiet Mode (chrome.scripting default; ${Math.round(this.cdpIdleDetachMs / 1000)}s CDP auto-detach)` : `CDP Mode (${Math.round(this.cdpIdleDetachMs / 1000)}s auto-detach; reload extension for Quiet Mode)`}`,
-        `Safety: ${extStatus.paused ? 'PAUSED (resume in Chrome toolbar popup)' : 'active'} | protected domains: ${extStatus.protectedDomains?.length ?? 0}${extStatus.protectedDomains?.length ? ` (${extStatus.protectedDomains.slice(0, 5).join(', ')})` : ''}`,
+        `Safety: ${extStatus.paused ? 'PAUSED (resume in Chrome toolbar popup or `t3browse resume`)' : 'active'} | protected domains: ${extStatus.protectedDomains?.length ?? 0}${extStatus.protectedDomains?.length ? ` (${extStatus.protectedDomains.slice(0, 5).join(', ')})` : ''}`,
         `Active tabs: ${extStatus.ownedTabIds.length} owned, ${extStatus.borrowedTabIds.length} borrowed, ${extStatus.attachedTabIds.length} debugger-attached`,
       ];
       if (extStatus.taskGroups.length > 0) {
@@ -865,6 +866,34 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
     const tabId = this.resolveTabForClient(input.tabId, client);
     return await this.engine.manageTab(tabId, input);
+  }
+
+  // ── Human-Only Safety Controls (CLI & Popup only — NEVER exposed via MCP or run sandbox) ──
+
+  public async handleSafetyStatus(): Promise<SafetyStateResponse> {
+    return await this.call<SafetyStateResponse>('safety.get');
+  }
+
+  public async handleSafetyPause(paused: boolean): Promise<SafetyStateResponse> {
+    return await this.call<SafetyStateResponse>('safety.setPaused', { paused: Boolean(paused) });
+  }
+
+  public async handleSafetyProtect(
+    op: 'add' | 'remove' | 'preset',
+    domain?: string,
+  ): Promise<SafetyStateResponse> {
+    if (op === 'preset') {
+      return await this.call<SafetyStateResponse>('safety.applyPresets');
+    }
+    if (op === 'add') {
+      if (!domain?.trim()) throw new Error('Domain is required (e.g. chase.com)');
+      return await this.call<SafetyStateResponse>('safety.addProtected', { domain: domain.trim() });
+    }
+    if (op === 'remove') {
+      if (!domain?.trim()) throw new Error('Domain is required');
+      return await this.call<SafetyStateResponse>('safety.removeProtected', { domain: domain.trim() });
+    }
+    throw new Error(`Unsupported protect operation: ${String(op)}`);
   }
 
   // ── Localhost HTTP Router ────────────────────────────────────────────────
@@ -943,6 +972,27 @@ export class T3BrowseDaemon implements ExtensionBridge {
         if (input.action !== 'status') {
           this.reportActivity(`manage ${input.action}`, t0);
         }
+        this.sendJson(res, 200, out);
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/safety/status') {
+        const out = await this.handleSafetyStatus();
+        this.sendJson(res, 200, out);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/safety/pause') {
+        const paused = Boolean((body as Record<string, unknown>).paused);
+        const out = await this.handleSafetyPause(paused);
+        this.sendJson(res, 200, out);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/safety/protect') {
+        const op = String((body as Record<string, unknown>).op ?? 'add') as 'add' | 'remove' | 'preset';
+        const domain =
+          typeof (body as Record<string, unknown>).domain === 'string'
+            ? String((body as Record<string, unknown>).domain)
+            : undefined;
+        const out = await this.handleSafetyProtect(op, domain);
         this.sendJson(res, 200, out);
         return;
       }
