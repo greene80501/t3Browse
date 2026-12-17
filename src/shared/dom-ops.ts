@@ -683,9 +683,18 @@ export function runSnapshot(cfg: any = {}): Record<string, unknown> {
     const type = (el.getAttribute('type') || '').toLowerCase();
     let kind = role || tag;
     if (tag === 'a') kind = 'link';
-    else if (tag === 'input') kind = type || 'text';
+    else if (tag === 'input') {
+      const t = type || 'text';
+      kind =
+        t === 'text' || t === 'email' || t === 'search' || t === 'url' || t === 'tel' || t === 'number'
+          ? t === 'text'
+            ? 'input'
+            : `input:${t}`
+          : t;
+    }
     else if (tag === 'textarea') kind = 'textarea';
     else if (tag === 'select') kind = 'select';
+    else if (el.isContentEditable) kind = 'editable';
 
     const name = getAccessibleName(el);
     const parts = [`[${ref}] ${kind}`];
@@ -1083,8 +1092,13 @@ export function runDomClick(cfg: any = {}): Record<string, unknown> {
   if (/\b(?:alert|confirm|prompt)\s*\(/.test(inlineOnclick)) {
     return { ok: false, reason: 'needs_cdp_dialog', error: 'Element invokes a synchronous JS dialog (routing via CDP)' };
   }
-  if (el.tagName === 'CANVAS' || el.isContentEditable) {
-    return { ok: false, reason: 'needs_cdp_trusted', error: 'Canvas/contentEditable click requires native CDP input' };
+  if (
+    el.tagName === 'CANVAS' ||
+    el.isContentEditable ||
+    String(el.getAttribute?.('target') || '').toLowerCase() === '_blank' ||
+    /\b(?:window\.)?open\s*\(/.test(inlineOnclick)
+  ) {
+    return { ok: false, reason: 'needs_cdp_trusted', error: 'Element requires native trusted CDP click (canvas/contentEditable/popup)' };
   }
   try {
     el.focus?.({ preventScroll: true });

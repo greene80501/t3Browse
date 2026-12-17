@@ -135,7 +135,7 @@ async function main() {
     assert.match(snap.text, /Apply Code/);
 
     // Extract iframe refs for Promo code input and Apply Code button
-    const promoRef = snap.text.match(/\[(e\d+)\]\s+(?:textbox|input)\s+"Promo code"/)?.[1];
+    const promoRef = snap.text.match(/\[(e\d+)\]\s+(?:text|textbox|input)\s+"Promo code"/)?.[1];
     const applyRef = snap.text.match(/\[(e\d+)\]\s+button\s+"Apply Code"/)?.[1];
     assert.ok(promoRef && applyRef, `Expected quiet iframe refs in snapshot:\n${snap.text}`);
 
@@ -252,7 +252,7 @@ async function main() {
       ],
       returnView: 'none',
     });
-    assert.match(waitRes.text, /wait response 200/);
+    assert.match(waitRes.text, /wait response (?:[A-Z]+ )?200/);
     assert.equal(daemon.engine.hasPersistentCdpHold(tabId), false);
     out.push('PASS 4. Event-driven waitForResponse (matched 200 /api/delayed & released temporary Network.enable)');
 

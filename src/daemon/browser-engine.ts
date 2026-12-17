@@ -148,7 +148,8 @@ const NOISE_IFRAME_URL_RE =
 const MAX_OOPIF_FRAMES = 3;
 const MAX_OOPIF_CHARS = 2000;
 const DEFAULT_OOPIF_TIMEOUT_MS = 1500;
-const DEFAULT_ACTION_TIMEOUT_MS = 2000;
+// Background Quiet Mode tabs can be timer-throttled by Chrome to ~1Hz; 3.5s covers 2-3 chained SPA ticks without slowing ready elements.
+const DEFAULT_ACTION_TIMEOUT_MS = 3500;
 const LOST_CONTEXT_RE = /Cannot find context|context was destroyed|Execution context/i;
 const MAX_LOG_ITEMS = 250;
 
