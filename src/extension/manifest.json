@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "t3Browse",
   "version": "0.1.0",
-  "description": "Token-efficient local browser bridge for AI coding agents with named task tab groups and seamless existing-tab attachment.",
+  "description": "Unofficial real-Chrome browser bridge for T3 Code and MCP coding agents — Hybrid Quiet Mode, named task tab groups, and human-only safety controls.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3SSH5rBYqRjQvL/Anlau1HLzlf9rK2bB1bDmtJrqc8n538GTHp0walVQZ3+dObegEnMxsyVwDRHnt9ydj+0jYt+IRApxYsugoXxfZYdzjU7dfeHG32I2gVHkkjsPqdQLGzzxpwgHTjwHmalyrmZlMSZTKxocqB//+vKktU72q+Qd3/BTTSWAl+uB8SssrjKNRRxtynG9vKiul3qnKxDI0TN+BSEP//cYRXk+gKPAdlj2foZHLq/Mh5VLiNT0Wx8DyV63S7D3VHCuCnyr8jfcrkJjzYpcB5AcjPsl5+oilqwh3iuG3wbaV7C17y9gnDavKukQ8O+ih0+zU2aiR8p3WwIDAQAB",
   "permissions": [
     "debugger",

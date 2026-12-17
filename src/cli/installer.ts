@@ -3,11 +3,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { APP_NAME } from '../shared/config.js';
 
-export type SupportedAgent = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'cursor' | 'claude-desktop';
+export type SupportedAgent =
+  | 't3code'
+  | 'claude'
+  | 'codex'
+  | 'antigravity'
+  | 'opencode'
+  | 'cursor'
+  | 'kiro'
+  | 'fx'
+  | 'claude-desktop';
+
 export type ToolsProfile = 'standard' | 'ultra' | 'granular';
+
+export type ConfigFormat = 'json-t3code' | 'json-mcpServers' | 'toml-codex' | 'json-opencode';
 
 export interface AgentConfigStatus {
   configured: boolean;
+  disabled?: boolean;
   toolsProfile?: string;
   binPath?: string;
   stalePath?: boolean;
@@ -18,28 +31,89 @@ export interface AgentTarget {
   id: SupportedAgent;
   label: string;
   configPath: string;
-  format: 'json-mcpServers' | 'toml-codex' | 'json-opencode';
+  format: ConfigFormat;
   detected: boolean;
 }
 
-function getAppDataDir(): string {
+export type SkillTargetId = 'agents' | 'claude' | 'codex' | 'opencode';
+
+export interface SkillTarget {
+  id: SkillTargetId;
+  label: string;
+  skillPath: string;
+  detected: boolean;
+  installed: boolean;
+}
+
+const AGENT_ALIASES: Record<string, SupportedAgent> = {
+  t3: 't3code',
+  't3-code': 't3code',
+  t3code: 't3code',
+  claude: 'claude',
+  'claude-code': 'claude',
+  codex: 'codex',
+  antigravity: 'antigravity',
+  opencode: 'opencode',
+  cursor: 'cursor',
+  grok: 'cursor',
+  'grok-build': 'cursor',
+  kiro: 'kiro',
+  fx: 'fx',
+  'claude-desktop': 'claude-desktop',
+};
+
+export function resolveAgentAlias(raw: string): SupportedAgent | undefined {
+  return AGENT_ALIASES[raw.trim().toLowerCase()];
+}
+
+function getAppDataDir(env: NodeJS.ProcessEnv): string {
   if (process.platform === 'win32') {
-    return process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    return env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
   }
   if (process.platform === 'darwin') {
     return path.join(os.homedir(), 'Library', 'Application Support');
   }
-  return process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  return env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
 }
 
-function getConfigDir(): string {
-  return process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+function getConfigDir(home: string, env: NodeJS.ProcessEnv, homeOverride?: string): string {
+  if (!homeOverride && env.XDG_CONFIG_HOME?.trim()) {
+    return env.XDG_CONFIG_HOME.trim();
+  }
+  return path.join(home, '.config');
 }
 
-export function discoverAgentTargets(homeOverride?: string): AgentTarget[] {
+function resolveEnvDir(
+  env: NodeJS.ProcessEnv,
+  envKey: string,
+  fallbackPath: string,
+  useEnv: boolean,
+): string {
+  const val = useEnv ? env[envKey]?.trim() : undefined;
+  return val && val.length > 0 ? path.resolve(val) : fallbackPath;
+}
+
+export function discoverAgentTargets(
+  homeOverride?: string,
+  envOverride?: NodeJS.ProcessEnv,
+): AgentTarget[] {
   const home = homeOverride ?? os.homedir();
-  const appData = homeOverride ? path.join(home, 'AppData', 'Roaming') : getAppDataDir();
-  const cfgDir = homeOverride ? path.join(home, '.config') : getConfigDir();
+  const env = envOverride ?? process.env;
+  const useEnv = Boolean(envOverride || !homeOverride);
+  const appData = homeOverride && !envOverride ? path.join(home, 'AppData', 'Roaming') : getAppDataDir(env);
+  const cfgDir = getConfigDir(home, env, homeOverride);
+
+  const t3Home = resolveEnvDir(env, 'T3CODE_HOME', path.join(home, '.t3'), useEnv);
+  const t3SettingsPath = path.join(t3Home, 'userdata', 'settings.json');
+
+  const claudeDir = resolveEnvDir(env, 'CLAUDE_CONFIG_DIR', home, useEnv);
+  const claudePath = path.join(claudeDir, '.claude.json');
+
+  const codexDir = resolveEnvDir(env, 'CODEX_HOME', path.join(home, '.codex'), useEnv);
+  const codexPath = path.join(codexDir, 'config.toml');
+
+  const fxDir = resolveEnvDir(env, 'FX_HOME', path.join(home, '.fx'), useEnv);
+  const fxPath = path.join(fxDir, 'mcp.json');
 
   const antigravityCandidates = [
     path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
@@ -48,7 +122,7 @@ export function discoverAgentTargets(homeOverride?: string): AgentTarget[] {
   const antigravityPath =
     antigravityCandidates.find((p) => fs.existsSync(p)) ??
     antigravityCandidates.find((p) => fs.existsSync(path.dirname(p))) ??
-    antigravityCandidates[1]!;
+    antigravityCandidates[0]!;
 
   const opencodeCandidates = [
     path.join(cfgDir, 'opencode', 'opencode.jsonc'),
@@ -61,17 +135,25 @@ export function discoverAgentTargets(homeOverride?: string): AgentTarget[] {
     opencodeCandidates.find((p) => fs.existsSync(path.dirname(p))) ??
     opencodeCandidates[0]!;
 
-  const targets: Omit<AgentTarget, 'detected'>[] = [
+  const targets: Array<Omit<AgentTarget, 'detected'> & { extraDetectPaths?: string[] }> = [
+    {
+      id: 't3code',
+      label: 'T3 Code',
+      configPath: t3SettingsPath,
+      format: 'json-t3code',
+      extraDetectPaths: [t3Home],
+    },
     {
       id: 'claude',
       label: 'Claude Code',
-      configPath: path.join(home, '.claude.json'),
+      configPath: claudePath,
       format: 'json-mcpServers',
+      extraDetectPaths: [path.join(home, '.claude')],
     },
     {
       id: 'codex',
       label: 'Codex',
-      configPath: path.join(home, '.codex', 'config.toml'),
+      configPath: codexPath,
       format: 'toml-codex',
     },
     {
@@ -88,8 +170,21 @@ export function discoverAgentTargets(homeOverride?: string): AgentTarget[] {
     },
     {
       id: 'cursor',
-      label: 'Cursor',
+      label: 'Grok Build / Cursor',
       configPath: path.join(home, '.cursor', 'mcp.json'),
+      format: 'json-mcpServers',
+    },
+    {
+      id: 'kiro',
+      label: 'Kiro',
+      configPath: path.join(home, '.kiro', 'settings', 'mcp.json'),
+      format: 'json-mcpServers',
+      extraDetectPaths: [path.join(home, '.kiro')],
+    },
+    {
+      id: 'fx',
+      label: 'fx',
+      configPath: fxPath,
       format: 'json-mcpServers',
     },
     {
@@ -100,10 +195,15 @@ export function discoverAgentTargets(homeOverride?: string): AgentTarget[] {
     },
   ];
 
-  return targets.map((t) => ({
-    ...t,
-    detected: fs.existsSync(t.configPath) || fs.existsSync(path.dirname(t.configPath)),
-  }));
+  return targets.map(({ extraDetectPaths, ...t }) => {
+    // For ~/.claude.json, path.dirname is `home` which always exists, so check the file or ~/.claude instead
+    const parentIsHome = path.resolve(path.dirname(t.configPath)) === path.resolve(home);
+    const detected =
+      fs.existsSync(t.configPath) ||
+      (!parentIsHome && fs.existsSync(path.dirname(t.configPath))) ||
+      Boolean(extraDetectPaths?.some((p) => fs.existsSync(p)));
+    return { ...t, detected };
+  });
 }
 
 /**
@@ -192,7 +292,7 @@ export function patchCodexToml(existing: string, command: string, args: string[]
 
 export function patchJsonConfig(
   existingRaw: string | undefined,
-  format: 'json-mcpServers' | 'json-opencode',
+  format: 'json-t3code' | 'json-mcpServers' | 'json-opencode',
   command: string,
   args: string[],
   remove = false,
@@ -205,7 +305,32 @@ export function patchJsonConfig(
     }
   }
 
-  if (format === 'json-mcpServers') {
+  if (format === 'json-t3code') {
+    const servers =
+      root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
+        ? { ...(root.mcpServers as Record<string, unknown>) }
+        : {};
+    if (remove) {
+      delete servers[APP_NAME];
+    } else {
+      const existingEntry = servers[APP_NAME] as
+        | { transport?: { env?: unknown[] } }
+        | undefined;
+      const preservedEnv = Array.isArray(existingEntry?.transport?.env)
+        ? existingEntry.transport.env
+        : [];
+      servers[APP_NAME] = {
+        enabled: true,
+        transport: {
+          type: 'stdio',
+          command,
+          args,
+          env: preservedEnv,
+        },
+      };
+    }
+    root.mcpServers = servers;
+  } else if (format === 'json-mcpServers') {
     const servers =
       root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
         ? { ...(root.mcpServers as Record<string, unknown>) }
@@ -251,6 +376,13 @@ export function buildMcpArgs(binEntryPath: string, toolsProfile: ToolsProfile = 
   return toolsProfile !== 'standard' ? [binEntryPath, 'mcp', '--tools', toolsProfile] : [binEntryPath, 'mcp'];
 }
 
+function writeFileAtomic(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
 export function installForAgent(
   target: AgentTarget,
   nodePath: string,
@@ -272,8 +404,7 @@ export function installForAgent(
 
   if (prev === next) return { changed: false, path: target.configPath };
 
-  fs.mkdirSync(path.dirname(target.configPath), { recursive: true });
-  fs.writeFileSync(target.configPath, next, 'utf8');
+  writeFileAtomic(target.configPath, next);
   return { changed: true, path: target.configPath };
 }
 
@@ -291,6 +422,7 @@ export function inspectAgentConfig(target: AgentTarget, expectedBinPath?: string
   try {
     const raw = fs.readFileSync(target.configPath, 'utf8');
     let args: string[] | undefined;
+    let disabled = false;
 
     if (target.format === 'toml-codex') {
       const lines = raw.replace(/\r\n/g, '\n').split('\n');
@@ -302,24 +434,49 @@ export function inspectAgentConfig(target: AgentTarget, expectedBinPath?: string
           continue;
         }
         if (inSection && t.startsWith('[')) break;
+        if (inSection && /^enabled\s*=\s*false\b/.test(t)) {
+          disabled = true;
+        }
         if (inSection && t.startsWith('args')) {
           const m = t.match(/args\s*=\s*(\[.*\])/);
           if (m) {
             args = JSON.parse(m[1]!) as string[];
-            break;
           }
         }
       }
       if (!inSection) return { configured: false };
     } else {
       const parsed = JSON.parse(stripJsonComments(raw)) as Record<string, unknown>;
-      if (target.format === 'json-mcpServers') {
-        const entry = (parsed.mcpServers as Record<string, { args?: string[] }> | undefined)?.[APP_NAME];
+      if (target.format === 'json-t3code' || target.format === 'json-mcpServers') {
+        const entry = (
+          parsed.mcpServers as
+            | Record<
+                string,
+                {
+                  enabled?: boolean;
+                  disabled?: boolean;
+                  args?: unknown[];
+                  transport?: { type?: string; args?: unknown[] };
+                }
+              >
+            | undefined
+        )?.[APP_NAME];
         if (!entry) return { configured: false };
-        args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+        disabled = 'enabled' in entry ? entry.enabled === false : entry.disabled === true;
+        const rawArgs = Array.isArray(entry.transport?.args)
+          ? entry.transport.args
+          : Array.isArray(entry.args)
+            ? entry.args
+            : [];
+        args = rawArgs.map(String);
       } else {
-        const entry = (parsed.mcp as Record<string, { command?: string[] }> | undefined)?.[APP_NAME];
+        const entry = (
+          parsed.mcp as
+            | Record<string, { command?: unknown[]; enabled?: boolean }>
+            | undefined
+        )?.[APP_NAME];
         if (!entry) return { configured: false };
+        disabled = entry.enabled === false;
         args = Array.isArray(entry.command) ? entry.command.slice(1).map(String) : [];
       }
     }
@@ -339,6 +496,7 @@ export function inspectAgentConfig(target: AgentTarget, expectedBinPath?: string
     );
     return {
       configured: true,
+      ...(disabled ? { disabled: true } : {}),
       toolsProfile: extractToolsProfileFromArgs(argList),
       binPath: binArg,
       stalePath,
@@ -348,8 +506,100 @@ export function inspectAgentConfig(target: AgentTarget, expectedBinPath?: string
   }
 }
 
+export function resolveBundledSkillPath(binEntryPath: string): string {
+  return path.resolve(path.dirname(binEntryPath), '..', 'skills', APP_NAME, 'SKILL.md');
+}
+
+export function discoverSkillTargets(
+  homeOverride?: string,
+  envOverride?: NodeJS.ProcessEnv,
+): SkillTarget[] {
+  const home = homeOverride ?? os.homedir();
+  const env = envOverride ?? process.env;
+  const useEnv = Boolean(envOverride || !homeOverride);
+  const cfgDir = getConfigDir(home, env, homeOverride);
+
+  const t3Home = resolveEnvDir(env, 'T3CODE_HOME', path.join(home, '.t3'), useEnv);
+  const claudeSkillsDir = path.join(
+    resolveEnvDir(env, 'CLAUDE_CONFIG_DIR', path.join(home, '.claude'), useEnv),
+    'skills',
+  );
+  const codexSkillsDir = path.join(
+    resolveEnvDir(env, 'CODEX_HOME', path.join(home, '.codex'), useEnv),
+    'skills',
+  );
+  const agentsSkillsDir = path.join(home, '.agents', 'skills');
+  const opencodeSkillsDir = path.join(cfgDir, 'opencode', 'skills');
+
+  const raw: Array<{ id: SkillTargetId; label: string; skillPath: string; detectDirs: string[] }> = [
+    {
+      id: 'agents',
+      label: 'Shared Agents (~/.agents)',
+      skillPath: path.join(agentsSkillsDir, APP_NAME, 'SKILL.md'),
+      detectDirs: [path.join(home, '.agents'), t3Home],
+    },
+    {
+      id: 'claude',
+      label: 'Claude Code',
+      skillPath: path.join(claudeSkillsDir, APP_NAME, 'SKILL.md'),
+      detectDirs: [path.dirname(claudeSkillsDir), path.join(home, '.claude.json')],
+    },
+    {
+      id: 'codex',
+      label: 'Codex',
+      skillPath: path.join(codexSkillsDir, APP_NAME, 'SKILL.md'),
+      detectDirs: [path.dirname(codexSkillsDir)],
+    },
+    {
+      id: 'opencode',
+      label: 'OpenCode',
+      skillPath: path.join(opencodeSkillsDir, APP_NAME, 'SKILL.md'),
+      detectDirs: [path.dirname(opencodeSkillsDir)],
+    },
+  ];
+
+  return raw.map((t) => ({
+    id: t.id,
+    label: t.label,
+    skillPath: t.skillPath,
+    detected: t.detectDirs.some((d) => fs.existsSync(d)),
+    installed: fs.existsSync(t.skillPath),
+  }));
+}
+
+export function installSkillForTarget(
+  target: SkillTarget,
+  skillSourcePath: string,
+  remove = false,
+): { changed: boolean; path: string } {
+  const exists = fs.existsSync(target.skillPath);
+  if (remove) {
+    if (!exists) return { changed: false, path: target.skillPath };
+    fs.rmSync(path.dirname(target.skillPath), { recursive: true, force: true });
+    return { changed: true, path: target.skillPath };
+  }
+  const next = fs.readFileSync(skillSourcePath, 'utf8');
+  const prev = exists ? fs.readFileSync(target.skillPath, 'utf8') : undefined;
+  if (prev === next) return { changed: false, path: target.skillPath };
+  writeFileAtomic(target.skillPath, next);
+  return { changed: true, path: target.skillPath };
+}
+
+export function getCliShimDir(homeOverride?: string): string {
+  return path.join(homeOverride ?? os.homedir(), '.local', 'bin');
+}
+
+export function isCliShimOnPath(env: NodeJS.ProcessEnv = process.env, homeOverride?: string): boolean {
+  const shimDir = path.resolve(getCliShimDir(homeOverride)).toLowerCase();
+  const pathVal = env.PATH || env.Path || '';
+  return pathVal
+    .split(path.delimiter)
+    .filter(Boolean)
+    .some((p) => path.resolve(p).toLowerCase() === shimDir);
+}
+
 export function installCliShim(nodePath: string, binEntryPath: string): string {
-  const binDir = path.join(os.homedir(), '.local', 'bin');
+  const binDir = getCliShimDir();
   fs.mkdirSync(binDir, { recursive: true });
   if (process.platform === 'win32') {
     const cmdPath = path.join(binDir, `${APP_NAME}.cmd`);

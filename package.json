@@ -1,9 +1,9 @@
 {
   "name": "t3browse",
   "version": "0.1.0",
-  "description": "Token-efficient real-Chrome browser control for AI agents (T3 Code, Claude Code, Codex, Antigravity, OpenCode) with named task tab groups and in-place existing-tab attachment.",
+  "description": "Unofficial real-Chrome MCP browser bridge for T3 Code and AI coding agents (Claude Code, Codex, Grok Build, OpenCode, Antigravity, Kiro) — Hybrid Quiet Mode, named task tab groups, and 95%+ token savings.",
   "license": "MIT",
-  "author": "greene80501",
+  "author": "Wyatt Greene <greene80501>",
   "repository": {
     "type": "git",
     "url": "https://github.com/greene80501/t3Browse.git"
@@ -12,10 +12,43 @@
   "bugs": {
     "url": "https://github.com/greene80501/t3Browse/issues"
   },
+  "keywords": [
+    "t3-code",
+    "mcp",
+    "mcp-server",
+    "chrome",
+    "chrome-extension",
+    "browser-automation",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "opencode",
+    "antigravity",
+    "kiro"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "type": "module",
   "bin": {
     "t3browse": "./dist/bin.mjs"
   },
+  "files": [
+    "dist/bin.mjs",
+    "dist/mcp.mjs",
+    "dist/lib.mjs",
+    "dist/build-hash.txt",
+    "dist/extension/manifest.json",
+    "dist/extension/background.js",
+    "dist/extension/content-ops.js",
+    "dist/extension/popup.html",
+    "dist/extension/popup.js",
+    "dist/extension/icons",
+    "skills",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",

@@ -161,7 +161,7 @@ function renderSessions(status: PopupStatus): void {
     sessionsBody.innerHTML = `
       <div class="empty">
         <div class="empty-title">No active agent sessions</div>
-        <div class="empty-sub">Ready for T3 Code, Claude Code, Codex,<br/>Antigravity &amp; OpenCode</div>
+        <div class="empty-sub">Ready for T3 Code &amp; MCP agents<br/>Claude · Codex · OpenCode · Antigravity · Kiro</div>
       </div>
     `;
     return;

@@ -33,9 +33,14 @@ export {
 } from './shared/url-match.js';
 export {
   discoverAgentTargets,
+  discoverSkillTargets,
   inspectAgentConfig,
   installForAgent,
+  installSkillForTarget,
+  isCliShimOnPath,
   patchCodexToml,
   patchJsonConfig,
+  resolveAgentAlias,
+  resolveBundledSkillPath,
   stripJsonComments,
 } from './cli/installer.js';

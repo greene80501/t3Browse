@@ -64,67 +64,135 @@ function pngChunk(type, data) {
   return Buffer.concat([len, typeBuf, data, crc]);
 }
 
+function sdRoundedBox(px, py, cx, cy, hx, hy, r) {
+  const qx = Math.abs(px - cx) - (hx - r);
+  const qy = Math.abs(py - cy) - (hy - r);
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+}
+
+function sdSegment(px, py, ax, ay, bx, by) {
+  const pax = px - ax;
+  const pay = py - ay;
+  const bax = bx - ax;
+  const bay = by - ay;
+  const h = Math.max(0, Math.min(1, (pax * bax + pay * bay) / (bax * bax + bay * bay)));
+  return Math.hypot(pax - bax * h, pay - bay * h);
+}
+
+function pointInPoly(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i];
+    const [xj, yj] = pts[j];
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function sdPolygon(px, py, pts) {
+  let minD = Infinity;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const d = sdSegment(px, py, pts[j][0], pts[j][1], pts[i][0], pts[i][1]);
+    if (d < minD) minD = d;
+  }
+  return pointInPoly(px, py, pts) ? -minD : minD;
+}
+
 function generateIconPng(size) {
   const rgba = Buffer.alloc(size * size * 4);
-  const cx = (size - 1) / 2;
-  const cy = (size - 1) / 2;
-  const rCorner = size * 0.22;
+  const samples = size <= 48 ? 4 : 3;
+  const invN = 1 / (samples * samples);
+  const small = size <= 32;
+
+  const frameHalfW = small ? 44 : 42;
+  const frameHalfH = small ? 40 : 38;
+  const frameStroke = small ? 4.5 : 3.5;
+  const dividerHalf = small ? 3.5 : 2.75;
+  const dotR = small ? 5.2 : 4.2;
+  const cursorPts = small
+    ? [
+        [50, 57],
+        [84, 71.5],
+        [69, 76.5],
+        [63.5, 92],
+      ]
+    : [
+        [51, 58],
+        [82, 71.5],
+        [68.5, 76],
+        [63.5, 90],
+      ];
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+      let accA = 0;
+
+      for (let sy = 0; sy < samples; sy++) {
+        for (let sx = 0; sx < samples; sx++) {
+          const ux = ((x + (sx + 0.5) / samples) / size) * 128;
+          const uy = ((y + (sy + 0.5) / samples) / size) * 128;
+
+          const bgD = sdRoundedBox(ux, uy, 64, 64, 64, 64, 28);
+          if (bgD > 0) continue;
+
+          // Base dark squircle (#09090b) with subtle rim (#27272a)
+          let r = 9;
+          let g = 9;
+          let b = 11;
+          if (!small && bgD > -3) {
+            r = 39;
+            g = 39;
+            b = 42;
+          }
+
+          // Browser outer frame stroke
+          const frameD = Math.abs(sdRoundedBox(ux, uy, 64, 64, frameHalfW, frameHalfH, 14)) - frameStroke;
+          // Top tab bar horizontal divider
+          const divD = sdSegment(ux, uy, 24, 48, 104, 48) - dividerHalf;
+          // Active tab pill
+          const pillD = sdRoundedBox(ux, uy, small ? 63 : 58, small ? 36 : 37, small ? 14 : 12, small ? 4.5 : 3.5, small ? 4.5 : 3.5);
+          // Agent cursor pointer
+          const curD = sdPolygon(ux, uy, cursorPts) - (small ? 0.5 : 1.0);
+          // Emerald live status dot
+          const liveD = Math.hypot(ux - (small ? 37 : 36), uy - (small ? 36 : 37)) - dotR;
+          // Muted secondary dot (larger icons)
+          const mutedDotD = small ? 1 : Math.hypot(ux - 88, uy - 37) - 3;
+
+          if (mutedDotD <= 0) {
+            r = 113;
+            g = 113;
+            b = 122;
+          }
+          if (frameD <= 0 || divD <= 0 || pillD <= 0 || curD <= 0) {
+            r = 250;
+            g = 250;
+            b = 250;
+          }
+          if (liveD <= 0) {
+            r = 52;
+            g = 211;
+            b = 153;
+          }
+
+          accR += r;
+          accG += g;
+          accB += b;
+          accA += 255;
+        }
+      }
+
       const idx = (y * size + x) * 4;
-      // Rounded square SDF
-      const qx = Math.abs(x - cx) - (size / 2 - rCorner - 0.5);
-      const qy = Math.abs(y - cy) - (size / 2 - rCorner - 0.5);
-      const distSq = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) - rCorner;
-      if (distSq > 0.5) {
-        rgba[idx] = 0;
-        rgba[idx + 1] = 0;
-        rgba[idx + 2] = 0;
-        rgba[idx + 3] = 0;
-        continue;
+      const a = Math.round(accA * invN);
+      if (a > 0) {
+        rgba[idx] = Math.round(accR / (accA / 255));
+        rgba[idx + 1] = Math.round(accG / (accA / 255));
+        rgba[idx + 2] = Math.round(accB / (accA / 255));
+        rgba[idx + 3] = a;
       }
-
-      // Base sleek slate-to-indigo gradient
-      const t = (x + y) / (2 * size);
-      let r = Math.round(15 + t * 25);
-      let g = Math.round(23 + t * 55);
-      let b = Math.round(58 + t * 115);
-      let a = 255;
-
-      // Outer ring in bright cyan/sky
-      const dCenter = Math.hypot(x - cx, y - cy);
-      const outerR = size * 0.34;
-      const innerR = size * 0.23;
-      if (dCenter <= outerR && dCenter >= innerR) {
-        r = 56;
-        g = 189;
-        b = 248;
-      }
-
-      // Center pilot dot in emerald
-      if (dCenter <= size * 0.13) {
-        r = 52;
-        g = 211;
-        b = 153;
-      }
-
-      // Top-right pointer notch
-      const dx = x - cx;
-      const dy = y - cy;
-      if (dx > 0 && dy < 0 && Math.abs(dx + dy) < size * 0.08 && dCenter < size * 0.36) {
-        r = 248;
-        g = 250;
-        b = 252;
-      }
-
-      if (distSq > -0.5) {
-        a = Math.max(0, Math.min(255, Math.round((0.5 - distSq) * 255)));
-      }
-      rgba[idx] = r;
-      rgba[idx + 1] = g;
-      rgba[idx + 2] = b;
-      rgba[idx + 3] = a;
     }
   }
 
@@ -272,8 +340,15 @@ async function main() {
   fs.copyFileSync(manifestPath, path.join(extDistDir, 'manifest.json'));
   fs.copyFileSync(path.join(rootDir, 'src', 'extension', 'popup.html'), path.join(extDistDir, 'popup.html'));
 
-  // 5. Copy brand PNG icons (falls back to procedural PNG if source icons are absent)
+  // 5. Copy (or regenerate via --regen-icons) brand PNG icons
   const srcIconsDir = path.join(rootDir, 'src', 'extension', 'icons');
+  const regenIcons = process.argv.includes('--regen-icons');
+  if (regenIcons) {
+    fs.mkdirSync(srcIconsDir, { recursive: true });
+    for (const size of [16, 32, 48, 128, 512]) {
+      fs.writeFileSync(path.join(srcIconsDir, `icon${size}.png`), generateIconPng(size));
+    }
+  }
   for (const size of [16, 32, 48, 128]) {
     const srcIcon = path.join(srcIconsDir, `icon${size}.png`);
     const dstIcon = path.join(iconsDir, `icon${size}.png`);

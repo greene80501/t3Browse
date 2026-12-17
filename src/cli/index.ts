@@ -21,9 +21,16 @@ import type { ExtensionStatus } from '../shared/protocol.js';
 import {
   buildMcpArgs,
   discoverAgentTargets,
+  discoverSkillTargets,
+  getCliShimDir,
   inspectAgentConfig,
   installCliShim,
   installForAgent,
+  installSkillForTarget,
+  isCliShimOnPath,
+  resolveAgentAlias,
+  resolveBundledSkillPath,
+  type SkillTargetId,
   type SupportedAgent,
   type ToolsProfile,
 } from './installer.js';
@@ -72,16 +79,18 @@ function boolFlag(v: string | boolean | undefined): boolean | undefined {
 }
 
 function printHelp(): void {
-  console.log(`t3Browse v${APP_VERSION} — Real-Chrome browser tool for AI agents
+  console.log(`t3Browse v${APP_VERSION} — Real-Chrome browser control for T3 Code & MCP agents (unofficial)
 
 Usage:
-  t3browse setup [--agents claude,codex,antigravity,opencode|all|detected] [--tools standard|ultra|granular] [--uninstall]
+  t3browse setup [--t3 | --agents t3code,claude,codex,antigravity,opencode,cursor,kiro,fx|all|detected] [--tools standard|ultra|granular] [--skill] [--uninstall]
+  t3browse skill [install | uninstall | status] [--targets agents,claude,codex,opencode|all|detected]
   t3browse doctor
   t3browse status
   t3browse pause | resume
   t3browse protect [list | add <domain> | remove <domain> | preset]
   t3browse daemon [--stop | --restart]
   t3browse mcp [--tools standard|ultra|granular] Start stdio MCP server
+  t3browse --version
 
 Tab commands:
   t3browse tabs list [--query <q>]
@@ -114,6 +123,11 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
     return;
   }
 
+  if (cmd === '-v' || cmd === '--version' || cmd === 'version') {
+    console.log(`t3Browse v${APP_VERSION} (build ${readDiskBuildHash(binEntryPath) ?? APP_BUILD_HASH})`);
+    return;
+  }
+
   const { positional, flags } = parseFlags(rest);
   const projectRoot = path.resolve(path.dirname(binEntryPath), '..');
   const extensionDir = path.join(projectRoot, 'dist', 'extension');
@@ -127,7 +141,7 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
     }
     const toolsProfile = rawTools as ToolsProfile;
     const targets = discoverAgentTargets();
-    const agentsFlag = strFlag(flags.agents) ?? strFlag(flags.agent);
+    const agentsFlag = flags.t3 || flags['t3-code'] ? 't3code' : (strFlag(flags.agents) ?? strFlag(flags.agent));
 
     let selected = targets;
     if (agentsFlag === 'all' || agentsFlag === '*') {
@@ -135,10 +149,19 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
     } else if (agentsFlag === 'none') {
       selected = [];
     } else if (agentsFlag && agentsFlag !== 'detected') {
-      const wanted = new Set(agentsFlag.split(',').map((s) => s.trim().toLowerCase()) as SupportedAgent[]);
+      const wanted = new Set<SupportedAgent>();
+      for (const rawItem of agentsFlag.split(',')) {
+        const resolved = resolveAgentAlias(rawItem);
+        if (!resolved) {
+          throw new Error(
+            `Unknown agent "${rawItem.trim()}". Use: t3code, claude, codex, antigravity, opencode, cursor, kiro, fx, claude-desktop`,
+          );
+        }
+        wanted.add(resolved);
+      }
       selected = targets.filter((t) => wanted.has(t.id));
     } else {
-      // Default: install into all detected agents (plus Claude, Codex, Antigravity, OpenCode if detected)
+      // Default: install into all detected agents (including T3 Code if ~/.t3 exists)
       selected = targets.filter((t) => t.detected);
     }
 
@@ -149,38 +172,118 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
     console.log(`  Token file:   ${getTokenPath()}`);
     console.log(`  Extension ID: ${PINNED_EXTENSION_ID}`);
     console.log(`  Extension:    ${extensionDir}`);
-    if (!remove) console.log(`  Tool profile: ${toolsProfile} (${toolsProfile === 'ultra' ? '2 tools, ~515 tok' : toolsProfile === 'granular' ? '12 tools, ~2.2k tok' : '5 tools, ~1.4k tok'})`);
+    if (!remove) console.log(`  Tool profile: ${toolsProfile} (${toolsProfile === 'ultra' ? '2 tools, ~456 tok' : toolsProfile === 'granular' ? '13 tools, ~2.3k tok' : '5 tools, ~1.3k tok'})`);
     if (shimPath) console.log(`  CLI shim:     ${shimPath}`);
     console.log('');
 
+    let configuredT3Code = false;
     if (selected.length === 0 && !remove) {
-      console.log('No agent configs auto-detected. Re-run with e.g. `--agents claude,codex,antigravity,opencode` or add this MCP server entry manually:');
+      console.log('No agent configs auto-detected. Re-run with `--t3` or `--agents t3code,claude,codex,antigravity,opencode` or add this MCP server entry manually:');
     } else {
       for (const target of selected) {
         const res = installForAgent(target, process.execPath, binEntryPath, remove, toolsProfile);
-        console.log(`  ${remove ? 'Removed' : 'Configured'} ${target.label.padEnd(15)} -> ${res.path}${res.changed ? '' : ' (unchanged)'}`);
+        if (target.id === 't3code' && !remove) configuredT3Code = true;
+        console.log(`  ${remove ? 'Removed' : 'Configured'} ${target.label.padEnd(19)} -> ${res.path}${res.changed ? '' : ' (unchanged)'}`);
+      }
+    }
+
+    if (flags.skill) {
+      const skillSource = resolveBundledSkillPath(binEntryPath);
+      if (!remove && !fs.existsSync(skillSource)) {
+        throw new Error(`Bundled skill file not found at ${skillSource}`);
+      }
+      const skillTargets = discoverSkillTargets().filter((t) => t.detected || t.installed);
+      if (skillTargets.length > 0) {
+        console.log('');
+        for (const st of skillTargets) {
+          const res = installSkillForTarget(st, skillSource, remove);
+          console.log(`  ${remove ? 'Removed skill' : 'Installed skill'} ${st.label.padEnd(24)} -> ${res.path}${res.changed ? '' : ' (unchanged)'}`);
+        }
       }
     }
 
     if (!remove) {
-      console.log('\nMCP server entry (for T3 Code or any custom MCP client):');
-      console.log(
-        JSON.stringify(
-          {
-            [APP_NAME]: {
-              command: process.execPath,
-              args: mcpArgs,
+      if (configuredT3Code) {
+        console.log('\nT3 Code:');
+        console.log('  ~/.t3/userdata/settings.json updated — T3 Code picks this up automatically.');
+        console.log('  Every new Claude Code, Codex, Grok Build, OpenCode, Antigravity & Kiro session');
+        console.log('  inside T3 Code now gets `t3browse` (manage anytime in Settings -> Tools).');
+      } else {
+        console.log('\nMCP server entry (for T3 Code Settings -> Tools or any MCP client):');
+        console.log(
+          JSON.stringify(
+            {
+              [APP_NAME]: {
+                command: process.execPath,
+                args: mcpArgs,
+              },
             },
-          },
-          null,
-          2,
-        ),
-      );
+            null,
+            2,
+          ),
+        );
+      }
+
+      if (!flags.skill) {
+        console.log('\nOptional T3 Code skill (teaches agents when to use t3browse vs built-in preview):');
+        console.log('  t3browse skill install');
+      }
+
       console.log('\nNext step (one-time Chrome install, zero prompts afterwards):');
       console.log('  1. Open Chrome and go to: chrome://extensions');
       console.log('  2. Enable "Developer mode" (top right)');
       console.log(`  3. Click "Load unpacked" and select: ${extensionDir}`);
-      console.log('  4. Hybrid Quiet Mode runs reads/DOM actions via chrome.scripting with zero debugging bar (CDP auto-detaches in 5s).');
+      console.log('  4. Verify anytime with: t3browse doctor');
+    }
+    return;
+  }
+
+  if (cmd === 'skill') {
+    const sub = (positional[0] ?? 'status').toLowerCase();
+    const skillSource = resolveBundledSkillPath(binEntryPath);
+    const targets = discoverSkillTargets();
+    const rawTargets = strFlag(flags.targets) ?? strFlag(flags.target);
+
+    if (sub === 'status' || sub === 'list') {
+      console.log(`t3Browse Agent Skill (source: ${skillSource})\n`);
+      for (const t of targets) {
+        const state = t.installed ? 'installed' : t.detected ? 'available' : 'not detected';
+        console.log(`  [${state.padEnd(12)}] ${t.label.padEnd(26)} ${t.skillPath}`);
+      }
+      console.log('\nRun `t3browse skill install` to teach T3 Code / Claude / Codex / OpenCode when to use t3browse vs built-in preview.');
+      return;
+    }
+
+    if (sub !== 'install' && sub !== 'uninstall' && sub !== 'remove') {
+      throw new Error(`Unknown skill subcommand "${sub}". Use: status | install | uninstall`);
+    }
+
+    const remove = sub === 'uninstall' || sub === 'remove';
+    if (!remove && !fs.existsSync(skillSource)) {
+      throw new Error(`Bundled skill file not found at ${skillSource}`);
+    }
+
+    let selected = targets;
+    if (rawTargets === 'all' || rawTargets === '*') {
+      selected = targets;
+    } else if (rawTargets && rawTargets !== 'detected') {
+      const wanted = new Set(rawTargets.split(',').map((s) => s.trim().toLowerCase()) as SkillTargetId[]);
+      selected = targets.filter((t) => wanted.has(t.id));
+    } else {
+      selected = remove ? targets.filter((t) => t.installed) : targets.filter((t) => t.detected);
+      if (!remove && selected.length === 0) {
+        selected = targets.filter((t) => t.id === 'agents');
+      }
+    }
+
+    if (selected.length === 0) {
+      console.log(remove ? 'No installed t3browse skills found.' : 'No skill targets matched.');
+      return;
+    }
+
+    for (const t of selected) {
+      const res = installSkillForTarget(t, skillSource, remove);
+      console.log(`  ${remove ? 'Removed' : 'Installed'} ${t.label.padEnd(26)} -> ${res.path}${res.changed ? '' : ' (unchanged)'}`);
     }
     return;
   }
@@ -279,6 +382,31 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       }
     }
 
+    const shimPath = path.join(getCliShimDir(), process.platform === 'win32' ? `${APP_NAME}.cmd` : APP_NAME);
+    const shimExists = fs.existsSync(shimPath);
+    const shimOnPath = isCliShimOnPath();
+    if (!shimExists) {
+      checks.push({
+        level: 'WARN',
+        name: 'CLI shim',
+        detail: `Not installed at ${shimPath}`,
+        fix: 'Run `npm run setup` to install the `t3browse` CLI command.',
+      });
+    } else if (!shimOnPath) {
+      checks.push({
+        level: 'WARN',
+        name: 'CLI shim',
+        detail: `Installed at ${shimPath}, but ${getCliShimDir()} is not on PATH`,
+        fix: `Add ${getCliShimDir()} to your PATH so \`t3browse\` works from any terminal.`,
+      });
+    } else {
+      checks.push({
+        level: 'PASS',
+        name: 'CLI shim',
+        detail: `${shimPath} (on PATH)`,
+      });
+    }
+
     const targets = discoverAgentTargets();
     const detected = targets.filter((t) => t.detected);
     if (detected.length === 0) {
@@ -286,7 +414,7 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
         level: 'WARN',
         name: 'Agent MCP configs',
         detail: 'No supported AI agent config directories detected',
-        fix: 'Run `t3browse setup --agents claude,codex,antigravity,opencode` to configure.',
+        fix: 'Run `t3browse setup --t3` or `t3browse setup --agents claude,codex,antigravity,opencode` to configure.',
       });
     } else {
       for (const target of detected) {
@@ -305,6 +433,15 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
             detail: `Detected (${target.configPath}) but t3browse is not configured`,
             fix: `Run \`t3browse setup --agents ${target.id}\`.`,
           });
+        } else if (info.disabled) {
+          checks.push({
+            level: 'WARN',
+            name: `Agent: ${target.label}`,
+            detail: `Configured (${info.toolsProfile} profile) but DISABLED in ${target.configPath}`,
+            fix: target.id === 't3code'
+              ? 'Re-enable `t3browse` in T3 Code Settings -> Tools (or run `t3browse setup --t3`).'
+              : `Re-enable \`t3browse\` in ${target.configPath} (or run \`t3browse setup --agents ${target.id}\`).`,
+          });
         } else if (info.stalePath) {
           checks.push({
             level: 'WARN',
@@ -320,6 +457,23 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
           });
         }
       }
+    }
+
+    const skillTargets = discoverSkillTargets();
+    const installedSkills = skillTargets.filter((t) => t.installed);
+    if (installedSkills.length > 0) {
+      checks.push({
+        level: 'PASS',
+        name: 'Agent Skill',
+        detail: `Installed for ${installedSkills.map((t) => t.id).join(', ')}`,
+      });
+    } else {
+      checks.push({
+        level: 'WARN',
+        name: 'Agent Skill',
+        detail: 'Optional t3browse skill not installed (recommended for T3 Code users)',
+        fix: 'Run `t3browse skill install` so agents know when to use t3browse vs built-in preview.',
+      });
     }
 
     console.log(`t3Browse Doctor (v${APP_VERSION})\n`);
