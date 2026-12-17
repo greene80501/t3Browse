@@ -173,7 +173,6 @@ function computeSourceBuildHash(srcDir) {
 async function main() {
   fs.mkdirSync(iconsDir, { recursive: true });
   const buildHash = computeSourceBuildHash(path.join(rootDir, 'src'));
-  const buildDefine = { __T3BROWSE_BUILD_HASH__: JSON.stringify(buildHash) };
 
   // 1. Validate pinned manifest key
   const manifestPath = path.join(rootDir, 'src', 'extension', 'manifest.json');
@@ -183,7 +182,27 @@ async function main() {
     throw new Error(`Manifest key derived ID (${derivedId}) does not match expected (${EXPECTED_EXT_ID})`);
   }
 
-  // 2. Bundle CLI / Daemon / MCP Node entrypoint + programmatic library export
+  // 2. Build single-source-of-truth content-ops IIFE first so BOTH extension (Quiet Mode)
+  //    and daemon (CDP/OOPiF fallback) execute the exact same compiled DOM engine!
+  const contentOpsBuild = await esbuild.build({
+    entryPoints: [path.join(rootDir, 'src', 'extension', 'content-ops.ts')],
+    bundle: true,
+    minify: true,
+    write: false,
+    platform: 'browser',
+    format: 'iife',
+    target: 'chrome120',
+    sourcemap: false,
+  });
+  const contentOpsCode = contentOpsBuild.outputFiles[0].text;
+  fs.writeFileSync(path.join(extDistDir, 'content-ops.js'), contentOpsCode, 'utf8');
+
+  const buildDefine = {
+    __T3BROWSE_BUILD_HASH__: JSON.stringify(buildHash),
+    __T3BROWSE_CONTENT_OPS_JS__: JSON.stringify(contentOpsCode),
+  };
+
+  // 3. Bundle CLI / Daemon / MCP Node entrypoint + programmatic library export
   await esbuild.build({
     entryPoints: [path.join(rootDir, 'src', 'bin.ts')],
     outfile: path.join(distDir, 'bin.mjs'),
@@ -208,10 +227,10 @@ async function main() {
     define: buildDefine,
   });
 
-  // 2b. Write build hash next to dist/bin.mjs so long-lived MCP processes compare against disk, not stale memory
+  // 3b. Write build hash next to dist/bin.mjs so long-lived MCP processes compare against disk, not stale memory
   fs.writeFileSync(path.join(distDir, 'build-hash.txt'), buildHash + '\n', 'utf8');
 
-  // 3. Bundle Chrome MV3 extension background worker & popup
+  // 4. Bundle Chrome MV3 extension background worker & popup
   await esbuild.build({
     entryPoints: [path.join(rootDir, 'src', 'extension', 'background.ts')],
     outfile: path.join(extDistDir, 'background.js'),
@@ -229,17 +248,6 @@ async function main() {
     bundle: true,
     platform: 'browser',
     format: 'esm',
-    target: 'chrome120',
-    sourcemap: false,
-  });
-
-  await esbuild.build({
-    entryPoints: [path.join(rootDir, 'src', 'extension', 'content-ops.ts')],
-    outfile: path.join(extDistDir, 'content-ops.js'),
-    bundle: true,
-    minify: true,
-    platform: 'browser',
-    format: 'iife',
     target: 'chrome120',
     sourcemap: false,
   });

@@ -279,12 +279,12 @@ class MockChromeExtension {
     if (method === 'Runtime.evaluate') {
       const expr = String(params.expression || '');
       if (expr === 'document.readyState') return { result: { value: 'complete' } };
-      if (expr.includes('document.readyState') && expr.includes('location.href')) {
+      if (!expr.includes('__t3bRunOp(') && expr.includes('document.readyState') && expr.includes('location.href')) {
         return { result: { value: { ready: 'complete', href: tab?.url || 'about:blank' } } };
       }
       if (expr === 'location.href') return { result: { value: tab?.url || 'about:blank' } };
       if (expr === 'document.title') return { result: { value: tab?.title || '' } };
-      if (expr.includes('globalThis.__t3bSections = new Map()')) {
+      if (expr.includes('__t3bRunOp("outline"')) {
         return {
           result: {
             value: {
@@ -296,32 +296,32 @@ class MockChromeExtension {
           },
         };
       }
-      if (expr.includes('const KEEP_ATTRS = new Set')) {
+      if (expr.includes('__t3bRunOp("html"')) {
         return {
           result: { value: { ok: true, text: '<section id="overview"><h2>Overview</h2><p>Clean HTML</p></section>' } },
         };
       }
-      if (expr.includes('const walkMd =')) {
+      if (expr.includes('__t3bRunOp("markdown"')) {
         return {
           result: { value: { ok: true, text: '# Page\n\n## Overview\n\nClean markdown body' } },
         };
       }
-      if (expr.includes('const walkText =')) {
+      if (expr.includes('__t3bRunOp("text"')) {
         return {
           result: { value: { ok: true, text: '# Page\n\nClean readable text' } },
         };
       }
-      if (expr.includes('### Table ')) {
+      if (expr.includes('__t3bRunOp("tables"')) {
         return {
           result: { value: { ok: true, text: '### Table 1 (2 rows x 2 cols)\n| Metric | Value |\n| --- | --- |\n| Score | 99 |' } },
         };
       }
-      if (expr.includes("root.querySelectorAll('a[href]')")) {
+      if (expr.includes('__t3bRunOp("links"')) {
         return {
           result: { value: { ok: true, text: '[Docs](/docs)\n[API](/api)' } },
         };
       }
-      if (expr.includes('globalThis.__t3bRefs = new Map()')) {
+      if (expr.includes('__t3bRunOp("snapshot"')) {
         const staticLines = [
           'h1 "Stripe API Docs"',
           '<navigation "Sidebar">',
@@ -348,14 +348,14 @@ class MockChromeExtension {
           },
         };
       }
-      if (expr.includes('checkOcclusion')) {
+      if (expr.includes('__t3bRunOp("resolveTarget"')) {
         return {
           result: {
             value: { ok: true, x: 120, y: 240, width: 100, height: 32, tagName: 'BUTTON' },
           },
         };
       }
-      if (expr.includes('HTMLTextAreaElement.prototype')) {
+      if (expr.includes('__t3bRunOp("fill"')) {
         this.snapshotVersion++;
         return { result: { value: { ok: true, tagName: 'INPUT' } } };
       }
@@ -767,7 +767,7 @@ test('daemon health exposes buildHash, auto-wait retries transient states & fail
         reply = { id: msg.id, result: {} };
       } else if (msg.method === 'Runtime.evaluate') {
         const expr = String(msg.params?.expression || '');
-        if (expr.includes('globalThis.__t3bRefs = new Map()')) {
+        if (expr.includes('__t3bRunOp("snapshot"')) {
           reply = {
             id: msg.id,
             result: {
@@ -786,7 +786,7 @@ test('daemon health exposes buildHash, auto-wait retries transient states & fail
               },
             },
           };
-        } else if (expr.includes('const findBestInnerScroller =')) {
+        } else if (expr.includes('__t3bRunOp("scroll"')) {
           oopifScrollCalled = true;
           reply = {
             id: msg.id,
@@ -798,7 +798,7 @@ test('daemon health exposes buildHash, auto-wait retries transient states & fail
           };
         } else if (expr.includes('globalThis.__t3bRefs?.get("e8")') && msg.params?.returnByValue === false) {
           reply = { id: msg.id, result: { result: { objectId: 'oopif-file-obj' } } };
-        } else if (expr.includes('checkOcclusion')) {
+        } else if (expr.includes('__t3bRunOp("resolveTarget"')) {
           if (expr.includes('"#delayed-btn"')) {
             reply = { id: msg.id, result: { result: { value: { ok: false, reason: 'not_found', error: 'Not in iframe' } } } };
           } else {
@@ -826,7 +826,7 @@ test('daemon health exposes buildHash, auto-wait retries transient states & fail
     }
     if (method === 'Runtime.evaluate') {
       const expr = String(params.expression || '');
-      if (expr.includes('globalThis.__t3bRefs = new Map()')) {
+      if (expr.includes('__t3bRunOp("snapshot"')) {
         const res = origHandleCdp(tabId, method, params);
         if (res?.result?.value) {
           res.result.value.hasCrossOriginIframes = true;
@@ -846,7 +846,7 @@ test('daemon health exposes buildHash, auto-wait retries transient states & fail
         }
         return { result: { value: { ok: false, reason: 'not_found', error: 'Not mounted yet' } } };
       }
-      if (expr.includes('Provide ref, selector') && expr.includes('"ref":null,"selector":null,"section":null,"label":null,"text":null,"role":null')) {
+      if (expr.includes('__t3bRunOp("resolveTarget"') && expr.includes('"ref":null,"selector":null,"section":null,"label":null,"text":null,"role":null')) {
         return { result: { value: { ok: false, reason: 'invalid_target', error: 'Provide ref, selector, label/text, or x/y coordinates.' } } };
       }
       if (expr.includes('"#delayed-btn"')) {
@@ -985,11 +985,11 @@ test('daemon health exposes buildHash, auto-wait retries transient states & fail
         if (expr.includes('for (const el of s.values())')) {
           return { result: { value: 0 } };
         }
-        if (expr.includes('__t3b_som_overlay') && expr.includes('appendChild')) {
+        if (expr.includes('__t3bRunOp("annotateOverlay"')) {
           overlayAdded = true;
           return { result: { value: { count: 2, legend: ['e1:button "Buy"'] } } };
         }
-        if (expr.includes('__t3b_som_overlay') && expr.includes('el.remove()')) {
+        if (expr.includes('__t3bRunOp("removeAnnotateOverlay"')) {
           overlayRemoved = true;
           return { result: { value: true } };
         }
@@ -1495,7 +1495,7 @@ test('Group 3 primitives: downloads tracking & waitForDownload, waitForResponse 
       deletedCookies.push(params);
       return {};
     }
-    if (method === 'Runtime.evaluate' && String(params.expression || '').includes('window.localStorage')) {
+    if (method === 'Runtime.evaluate' && String(params.expression || '').includes('__t3bRunOp("storage"')) {
       if (String(params.expression || '').includes('"storageOp":"clear"')) {
         return { result: { value: { ok: true, origin: 'https://example.com', clearedLocal: 2, clearedSession: 1 } } };
       }

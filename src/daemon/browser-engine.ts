@@ -25,6 +25,7 @@ import {
   buildScrollExpression,
   buildSelectExpression,
   buildSnapshotExpression,
+  buildStorageExpression,
   computeSnapshotDiff,
   type ResolvedElementInfo,
   type ResolveFailureReason,
@@ -3443,52 +3444,7 @@ export class BrowserEngine {
             sessionStorage?: Array<{ key: string; value: string; length: number }>;
             clearedLocal?: number;
             clearedSession?: number;
-          }>(tabId, 'storage', storageArgs, () => {
-            const p = JSON.stringify(storageArgs);
-            return `(() => {
-              const cfg = ${p};
-              const op = cfg.storageOp === 'clear' ? 'clear' : 'read';
-              const type = cfg.storageType || 'all';
-              const flt = cfg.filter ? String(cfg.filter).toLowerCase() : null;
-              const kt = cfg.key ? String(cfg.key) : null;
-              const readS = (s) => {
-                const out = [];
-                try {
-                  for (let i = 0; i < s.length; i++) {
-                    const k = s.key(i);
-                    if (k === null) continue;
-                    if (kt && k !== kt) continue;
-                    if (flt && !k.toLowerCase().includes(flt)) continue;
-                    const v = s.getItem(k) || '';
-                    out.push({ key: k, value: v.slice(0, 500), length: v.length });
-                    if (out.length >= 100) break;
-                  }
-                } catch {}
-                return out;
-              };
-              const clearS = (s) => {
-                try {
-                  if (kt) { if (s.getItem(kt) !== null) { s.removeItem(kt); return 1; } return 0; }
-                  if (flt) {
-                    const rm = [];
-                    for (let i = 0; i < s.length; i++) { const k = s.key(i); if (k && k.toLowerCase().includes(flt)) rm.push(k); }
-                    for (const k of rm) s.removeItem(k);
-                    return rm.length;
-                  }
-                  const n = s.length; s.clear(); return n;
-                } catch { return 0; }
-              };
-              const res = { ok: true, origin: location.origin };
-              if (op === 'clear') {
-                if (type === 'all' || type === 'localStorage') res.clearedLocal = clearS(window.localStorage);
-                if (type === 'all' || type === 'sessionStorage') res.clearedSession = clearS(window.sessionStorage);
-              } else {
-                if (type === 'all' || type === 'localStorage') res.localStorage = readS(window.localStorage);
-                if (type === 'all' || type === 'sessionStorage') res.sessionStorage = readS(window.sessionStorage);
-              }
-              return res;
-            })()`;
-          });
+          }>(tabId, 'storage', storageArgs, () => buildStorageExpression(storageArgs));
 
           if (storageOp === 'clear') {
             if (webRes?.clearedLocal !== undefined) {
