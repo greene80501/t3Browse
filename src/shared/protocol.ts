@@ -40,6 +40,7 @@ export interface TaskGroupSummary {
   groupId?: number;
   color?: ChromeGroupColor;
   tabIds: number[];
+  keptIds?: number[];
   collapsed?: boolean;
 }
 

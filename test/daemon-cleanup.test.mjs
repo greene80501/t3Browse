@@ -103,3 +103,15 @@ test('an offline disconnect survives reconnect even when idle expiry is disabled
   assert.deepEqual(requests.map(r => r.tabIds), [[1]]);
   await daemon.stop();
 });
+
+test('finish preserves kept tabs and explicit task close overrides retention', async () => {
+  const { daemon, requests } = fixture([]);
+  daemon.call = async (_method, args) => {
+    requests.push(args);
+    return { closedOwned: [], detachedBorrowed: [] };
+  };
+  await daemon.handleTabs({ action: 'finish', task: 'A', clientId: 'one' });
+  await daemon.handleTabs({ action: 'close', task: 'A', clientId: 'one' });
+  assert.deepEqual(requests.map(r => r.includeKeepOpen), [false, true]);
+  await assert.rejects(daemon.handleTabs({ action: 'close', task: ' ' }), /task name/);
+});

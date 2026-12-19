@@ -97,9 +97,9 @@ Tab commands:
   t3browse tabs open <url> --task "<name>" [--view outline|snapshot|interactive|text|markdown] [--focus] [--keep-open] [--collapsed]
   t3browse tabs use [url] [--active] [--title <t>] [--tab <id>] [--view outline|snapshot|text|markdown] [--open-if-missing] [--task "<name>"]
   t3browse tabs keep [--tab <id> | --task <name>]
-  t3browse tabs close [--tab <id>]
+  t3browse tabs close [--tab <id> | --task <name>] (includes kept tabs)
   t3browse tabs release [--tab <id>]
-  t3browse tabs finish [--task "<name>"]
+  t3browse tabs finish [--task "<name>"] [--keep-tabs 12,34]
 
 Page commands:
   t3browse view [--tab <id>] [--mode snapshot|diff|outline|text|markdown|html|tables|links|find|extract|screenshot|console|network|downloads|pdf] [--section <s>] [--selector <s>] [--find <q>] [--offset N] [--annotate] [--schema '<json>'] [--raw-html] [--save <path>]

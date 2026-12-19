@@ -1144,6 +1144,7 @@ async function getStatus(): Promise<Record<string, unknown>> {
     const g = state.taskGroups[key];
     const liveGroup = g ? await chrome.tabGroups.get(g.groupId).catch(() => undefined) : undefined;
     groups.push({
+      keptIds: tabIds.filter(id => state.ownedTabs[id]?.keepOpen),
       clientId,
       task,
       groupId: liveGroup?.id ?? g?.groupId,
@@ -1837,13 +1838,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const sessions = new Set(Object.values(state.ownedTabs).map(r => r.clientId));
       const results = [];
       for (const clientId of sessions) {
-        if (clientId) results.push(await finishTask({ clientId, tabIds: Object.keys(state.ownedTabs), includeKeepOpen: true }));
+        if (clientId) results.push(await finishTask({ clientId, tabIds: Object.keys(state.ownedTabs), includeKeepOpen: msg.includeKept === true }));
       }
       sendResponse(results);
       return;
     }
+    if (msg?.type === 'popup:keep' && typeof msg.tabId === 'number') {
+      sendResponse(await keepTabs({ clientId: state.ownedTabs[msg.tabId]?.clientId, tabIds: [msg.tabId] }));
+      return;
+    }
     if (msg?.type === 'popup:close_task' && typeof msg.task === 'string') {
-      sendResponse(await finishTask({ clientId: msg.clientId, task: msg.task, includeKeepOpen: true }));
+      sendResponse(await finishTask({ clientId: msg.clientId, task: msg.task, includeKeepOpen: msg.includeKept === true }));
       return;
     }
     if (msg?.type === 'popup:toggle_group' && typeof msg.task === 'string') {

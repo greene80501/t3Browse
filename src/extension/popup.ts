@@ -5,6 +5,7 @@ interface TaskGroupItem {
   color?: string;
   collapsed?: boolean;
   tabIds: number[];
+  keptIds?: number[];
 }
 
 interface BorrowedTabItem {
@@ -207,15 +208,24 @@ function renderSessions(status: PopupStatus): void {
       <div class="row" data-client="${escapeHtml(g.clientId ?? '')}" data-focus-tab="${firstTabId}" title="Jump to ${escapeHtml(g.task)}">
         <span class="dot" style="background:${dotColor}"></span>
         <span class="row-title">${escapeHtml(g.task)}</span>
-        <span class="row-meta">${g.collapsed ? 'Collapsed · ' : ''}${tabsLabel}</span>
+        <span class="row-meta">${g.collapsed ? 'Collapsed · ' : ''}${tabsLabel}${g.keptIds?.length ? ' · ' + g.keptIds.length + ' kept' : ''}</span>
         <span class="row-actions">
-          <button class="row-btn" data-toggle-group="${escapeHtml(g.task)}" data-next-collapsed="${nextCollapsed}" title="${g.collapsed ? 'Expand group' : 'Collapse group'}">
+          ${g.groupId === undefined ? '' : `<button class="row-btn" data-toggle-group="${escapeHtml(g.task)}" data-next-collapsed="${nextCollapsed}" title="${g.collapsed ? 'Expand group' : 'Collapse group'}">
             ${g.collapsed ? ICON_UNFOLD : ICON_FOLD}
-          </button>
-          <button class="row-btn danger" data-close-task="${escapeHtml(g.task)}" title="Close group">${ICON_X}</button>
+          </button>`}
+          <button class="row-btn" data-finish-task="${escapeHtml(g.task)}" title="Finish temporary tabs">${ICON_UNLINK}</button>
+          <button class="row-btn danger" data-close-task="${escapeHtml(g.task)}" title="Close all task tabs, including kept tabs">${ICON_X}</button>
         </span>
       </div>
     `);
+    for (const id of g.tabIds) {
+      const kept = g.keptIds?.includes(id);
+      rows.push(`<div class="row" data-focus-tab="${id}">
+        <span class="row-title">Tab #${id}</span>
+        <span class="row-meta">${kept ? 'Kept' : 'Temporary'}</span>
+        ${kept ? '' : `<button class="btn" data-keep-tab="${id}">Keep</button>`}
+      </div>`);
+    }
   }
 
   for (const b of borrowed) {
@@ -347,9 +357,16 @@ sessionsBody.addEventListener('click', async (e) => {
   if (!target) return;
 
   const clientId = target.closest('[data-client]')?.getAttribute('data-client');
-  const closeTask = target.getAttribute('data-close-task');
+  const keepId = target.getAttribute('data-keep-tab');
+  if (keepId) {
+    await chrome.runtime.sendMessage({ type: 'popup:keep', tabId: Number(keepId) });
+    await refresh();
+    return;
+  }
+  const finishTask = target.getAttribute('data-finish-task');
+  const closeTask = target.getAttribute('data-close-task') ?? finishTask;
   if (closeTask) {
-    await chrome.runtime.sendMessage({ type: 'popup:close_task', clientId, task: closeTask });
+    await chrome.runtime.sendMessage({ type: 'popup:close_task', clientId, task: closeTask, includeKept: !finishTask });
     await refresh();
     return;
   }

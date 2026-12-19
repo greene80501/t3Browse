@@ -123,3 +123,13 @@ test('invalid keep selection or failed persistence aborts cleanup', async () => 
   await assert.rejects(f.finishTask({ ...args, keepTabIds: [1] }), /storage failed/);
   assert.equal(f.events.length, 0);
 });
+
+test('explicit task close overrides keep for this session only', async () => {
+  const f = fixture();
+  const args = { clientId: 'one', task: 'Search' };
+  f.state.ownedTabs[2] = { clientId: 'two', task: 'Search', keepOpen: true };
+  await f.keepTabs(args);
+  assert.deepEqual((await f.finishTask(args)).kept, [1]);
+  assert.deepEqual((await f.finishTask({ ...args, includeKeepOpen: true })).closedOwned, [1]);
+  assert.ok(f.tabs.has(2));
+});

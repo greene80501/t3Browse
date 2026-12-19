@@ -656,7 +656,11 @@ export class T3BrowseDaemon implements ExtensionBridge {
   public async handleTabs(input: TabsToolInput): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
 
-    switch (input.action) {
+    const closeTask = input.action === 'close' && input.task !== undefined && input.tabId === undefined;
+    if (closeTask && !input.task?.trim()) throw Error('A task name is required for task close');
+    if (input.keepTabIds !== undefined && input.action !== 'finish') throw Error('keepTabIds requires finish');
+    if (input.keepOpen !== undefined && !['open', 'use'].includes(input.action)) throw Error('Use keep to preserve an existing tab');
+    switch (closeTask ? 'finish' : input.action) {
       case 'list': {
         const tabs = await this.call<ChromeTabInfo[]>('tabs.list');
         return { text: this.engine.formatTabList(tabs, input.query), data: tabs };
@@ -781,9 +785,6 @@ export class T3BrowseDaemon implements ExtensionBridge {
       }
 
       case 'close': {
-        if (input.task && input.tabId === undefined) {
-          return await this.handleTabs({ ...input, action: 'finish' });
-        }
         const targetId = input.tabId ?? client.currentTabId;
         if (targetId === undefined) throw new Error('close requires tabId (no active tab selected)');
         const res = await this.call<{ closed: number[]; detached: number[]; failed?: number[]; missing?: number[] }>('tabs.close', {
@@ -807,7 +808,6 @@ export class T3BrowseDaemon implements ExtensionBridge {
       }
 
       case 'release': {
-        if (input.keepOpen !== undefined) throw Error('Use keep for an owned tab. Release only applies to borrowed tabs.');
         const targetIds = input.tabId !== undefined
           ? [input.tabId]
           : client.currentTabId !== undefined
@@ -833,7 +833,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
           task,
           tabIds,
           keepTabIds: input.keepTabIds,
-          includeKeepOpen: false,
+          includeKeepOpen: closeTask,
         });
         for (const id of res.kept ?? []) this.touchTab(id, 'owned', true, client.clientId);
         for (const id of [...res.closedOwned, ...(res.missing ?? [])]) {
