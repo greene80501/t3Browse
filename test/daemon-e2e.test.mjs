@@ -685,6 +685,7 @@ test('MCP stdio server supports standard (5 tools), ultra (2 tools), and granula
   const gran = await queryMcpTools(['--tools=granular']);
   for (const profile of [std, ultra, gran]) {
     const instructions = profile.initRes.result.instructions;
+    assert.match(instructions, /tabs\.readMany/);
     for (const action of ['visit', 'keep', 'finish']) assert.ok(instructions.includes('action:"' + action + '"'));
     const schema = profile.listRes.result.tools.find(t => t.name === 'tabs').inputSchema;
     assert.ok(schema.properties.action.enum.includes('keep'));

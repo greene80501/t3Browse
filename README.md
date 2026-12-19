@@ -132,6 +132,7 @@ Use one task name per assignment. Separate MCP client sessions can use identical
 
 | User request | Agent action |
 | --- | --- |
+| Read known URLs once | In `run`, use `return tabs.readMany({urls,task,view:"links"})`. It returns titles and links in order and closes its own background tab. Use `title` for titles alone or `outline` for sections. |
 | Read several pages in sequence | Call `tabs({action:"visit",task,url,view:"outline"})` for each URL. |
 | Compare pages at the same time | Use `open` for extra tabs. Close each extra when its work ends. For parallel reads in `run`, `tabs.read({task,url})` closes its own temporary tab after extraction. |
 | Keep the current result | Call `tabs({action:"keep",tabId})` immediately. Use `keepOpen:true` when opening a known result. |
@@ -139,6 +140,8 @@ Use one task name per assignment. Separate MCP client sessions can use identical
 | Finish with selected results | Call `tabs({action:"finish",task,keepTabIds:[id]})`. Omit the array to clean up all temporary tabs. Verify the returned IDs. |
 | Close a result even if previously kept | Call `tabs({action:"close",tabId})`. An explicit `close` with only a task name includes all kept tabs in that task. |
 | Stop using a personal tab | Call `tabs({action:"release",tabId})`. The tab stays open. |
+
+Use `tabs({action:"list",task})` to check only this task's remaining IDs and groups. Use inline `view:"links"` on `visit`, `open` or `use` to get the title and links in one call. Use `visit` for follow-up work on a page. The `readMany` helper accepts HTTP and HTTPS URLs. It leaves the selected tab alone and stops on the first error.
 
 Set `grouping` to `auto` (default), `always` or `never` when creating a tab. Selecting or pinning a temporary background tab protects it against automatic cleanup. The extension checks for changed form fields before it reuses a reading tab. Keep important work explicitly.
 

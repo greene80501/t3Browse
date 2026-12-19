@@ -14,17 +14,17 @@ export type McpToolsMode = 'standard' | 'ultra' | 'granular';
 
 function buildInstructions(toolsMode: McpToolsMode): string {
   const reading = toolsMode === 'ultra'
-    ? 'Use run with page and tabs. Use tabs.visit for sequential reads and tabs.read for independent one-off reads.'
+    ? 'Use run with page and tabs. Use tabs.read for parallel reads.'
     : toolsMode === 'granular'
-      ? 'Start with read_page_outline and use the dedicated reader for each section.'
-      : 'Start with outline, read relevant sections, then use snapshot and batched act steps.';
+      ? 'Use read_page_outline and section readers.'
+      : 'Use outline, sections, then snapshot and batched act steps.';
   return [
-    't3Browse controls real Chrome. Call tabs directly without checking status.',
-    'For sequential reads use tabs({action:"visit",url,task,view:"outline"}) with one task name. Use open only for separate tabs. Close extras immediately.',
-    'Use tabs({action:"use",tabId}) for user tabs. Never move or close them. Release only borrowed tabs.',
-    'On a keep request call tabs({action:"keep",tabId}) immediately, or keep by task for the whole group. Verify kept IDs.',
-    'Always finish with tabs({action:"finish",task}) and check leftovers. Only explicit user requests to close override keep via close by tabId or task.',
-    'Prefer DOM actions. If debugger access is blocked, try a quiet alternative. Respect pause and protected sites.',
+    'Real Chrome. Skip status. For known read-only URLs run `return tabs.readMany({urls,task,view:"outline"})`. One tab, auto-cleanup.',
+    'Otherwise reuse tabs({action:"visit",url,task,view:"outline"}). Close extras promptly.',
+    'Borrow user tabs with tabs({action:"use",tabId}). Never move or close them.',
+    'Keep requested results immediately via tabs({action:"keep",tabId}) or keep by task. Verify IDs.',
+    'Always tabs({action:"finish",task}). Check leftovers with list by task. Only an explicit close request overrides keep.',
+    'Prefer DOM. Respect pause and protected sites. Never approve debugging yourself.',
     reading,
   ].join('\n');
 }
@@ -90,7 +90,7 @@ export async function startMcpServer(
     'tabs',
     {
       description:
-        'visit reuses a task tab. open creates another. use borrows in place. Inline view: links includes title. keep by tabId or task. finish preserves kept IDs. close includes kept. release borrowed only. Options: title,newTitle,color,focus,collapsed,openIfMissing,maxChars.',
+        'visit reuses a task tab. open creates another. use borrows. links includes title. list by task. finish preserves kept IDs. close includes kept. release borrowed only. Options: title,newTitle,color,focus,collapsed,openIfMissing,maxChars.',
       inputSchema: z
         .object({
           action: z.enum(['list', 'visit', 'open', 'use', 'keep', 'close', 'release', 'finish', 'group']),
