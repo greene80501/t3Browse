@@ -87,3 +87,14 @@ test('a matching user group title cannot be used to rename a group', async () =>
   f.chrome.tabGroups.query = async () => [{ id: 33, title: 'Search' }];
   await assert.rejects(f.updateTaskGroup({ clientId: 'one', task: 'Search', newTitle: 'Other' }), /No active/);
 });
+
+test('release only detaches borrowed tabs', async () => {
+  const f = fixture();
+  const args = { clientId: 'one', tabIds: [1] };
+  await assert.rejects(f.releaseTabs(args), /keep/);
+  assert.ok(f.state.ownedTabs[1]);
+  f.state.borrowedTabs[2] = { clientId: 'one' };
+  await f.releaseTabs({ ...args, tabIds: [2] });
+  assert.ok(f.tabs.has(2));
+  assert.equal(f.state.borrowedTabs[2], undefined);
+});

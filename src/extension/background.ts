@@ -1014,6 +1014,10 @@ async function releaseTabs(params: Record<string, unknown>): Promise<{ released:
       ? [Number(params.tabId)]
       : [];
 
+  for (const id of rawIds) {
+    assertOwner(id, owner(params));
+    if (state.ownedTabs[id]) throw Error(`Tab #${id} is agent-owned. Use keep to retain it or close to remove it.`);
+  }
   const released: number[] = [];
   for (const tabId of rawIds) {
     if (!Number.isInteger(tabId)) continue;

@@ -707,6 +707,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
       }
 
       case 'release': {
+        if (input.keepOpen !== undefined) throw Error('Use keep for an owned tab. Release only applies to borrowed tabs.');
         const targetIds = input.tabId !== undefined
           ? [input.tabId]
           : client.currentTabId !== undefined
