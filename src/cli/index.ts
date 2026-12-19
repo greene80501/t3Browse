@@ -94,8 +94,8 @@ Usage:
 
 Tab commands:
   t3browse tabs list [--query <q>]
-  t3browse tabs visit <url> --task <name> [--view outline]
-  t3browse tabs open <url> --task "<name>" [--view outline|snapshot|interactive|text|markdown] [--focus] [--keep-open] [--collapsed]
+  t3browse tabs visit <url> --task <name> [--view outline|title|links|text|markdown]
+  t3browse tabs open <url> --task "<name>" [--view outline|snapshot|interactive|text|markdown|links|title] [--focus] [--keep-open] [--collapsed]
   t3browse tabs use [url] [--active] [--title <t>] [--tab <id>] [--view outline|snapshot|text|markdown] [--open-if-missing] [--task "<name>"]
   t3browse tabs keep [--tab <id> | --task <name>]
   t3browse tabs close [--tab <id> | --task <name>] (includes kept tabs)

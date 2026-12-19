@@ -241,3 +241,20 @@ test('tool text shows group state and exact cleanup decisions without a second s
   const result = await daemon.handleTabs({ ...args, action: 'finish' });
   assert.match(result.text, /closed #1.*kept #2.*released #3/);
 });
+
+test('inline links return the page title and targets, title alone skips DOM extraction', async () => {
+  const { daemon } = fixture([]);
+  const info = { ...tab(3, 'a'), url: 'https://example.org/', title: 'Example Domain', status: 'complete', reading: true };
+  daemon.call = async method => method === 'tabs.list' ? [info] : info;
+  let views = 0;
+  daemon.engine.view = async (_, input) => {
+    assert.equal(input.mode, 'links');
+    views++;
+    return { text: '[Learn more](https://iana.org/help/example-domains)' };
+  };
+  const args = { action: 'visit', task: 'Research', clientId: 'a', url: info.url };
+  const links = await daemon.handleTabs({ ...args, view: 'links' });
+  assert.match(links.text, /Example Domain[\s\S]*iana.org/);
+  assert.match((await daemon.handleTabs({ ...args, view: 'title' })).text, /Example Domain/);
+  assert.equal(views, 1);
+});

@@ -794,9 +794,13 @@ export class T3BrowseDaemon implements ExtensionBridge {
             this.engine.waitForLoadState(info.tabId, 'domcontentloaded', 3000, true)).catch(() => undefined);
         }
 
-        let text = `${candidate ? 'Reused' : 'Opened'} owned tab #${info.tabId} for "${task}" (${compactDisplayUrl(info.url)})`;
+        const inline = input.view && input.view !== 'none' && url !== 'about:blank';
+        const needsTitle = input.view === 'title' || input.view === 'links';
+        let text = `${candidate ? 'Reused' : 'Opened'} #${info.tabId} "${task}"`;
+        if (!inline || needsTitle) text += ` ${compactDisplayUrl(info.url)}`;
         text += ` [${info.keepOpen ? 'kept' : 'temporary'}${info.groupId >= 0 ? ', group #' + info.groupId : ''}]`;
-        if (input.view && input.view !== 'none' && url !== 'about:blank') {
+        if (needsTitle) text += '\n' + (info.title || '(untitled)');
+        if (inline && input.view !== 'title' && input.view !== 'none') {
           const viewOpts: ViewToolInput =
             input.view === 'interactive'
               ? { mode: 'snapshot', interactiveOnly: true, maxChars: input.maxChars }
@@ -858,7 +862,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         const groupNote = attached.groupTitle ? ` (kept in your group "${attached.groupTitle}")` : ' (kept in place, not regrouped)';
         let text = `Attached to existing tab #${attached.tabId} [${match.reason}]${groupNote}: ${attached.title || '(untitled)'} — ${compactDisplayUrl(attached.url)}`;
         if (attached.ownership === 'owned') text += attached.keepOpen ? ' [kept]' : ' [temporary]';
-        if (input.view && input.view !== 'none') {
+        if (input.view && input.view !== 'none' && input.view !== 'title') {
           const viewOpts: ViewToolInput =
             input.view === 'interactive'
               ? { mode: 'snapshot', interactiveOnly: true, maxChars: input.maxChars }

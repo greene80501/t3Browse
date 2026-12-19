@@ -310,6 +310,7 @@ export async function executeRunScript(
       if (id === undefined) throw Error('No tab returned for reference read');
       try {
         ctx.holdTab(id);
+        if (opts.view === 'title') return { text: (opened.data as { title?: string }).title || '(untitled)', tabId: id };
         const mode = opts.view === 'interactive' ? 'snapshot' : opts.view === 'none' ? 'outline' : opts.view;
         return await ctx.engine.view(id, { mode: mode ?? 'outline', maxChars: opts.maxChars, interactiveOnly: opts.view === 'interactive' });
       } finally {

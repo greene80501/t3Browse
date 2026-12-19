@@ -223,7 +223,7 @@ export interface TabsToolInput {
   keepOpen?: boolean;
   keepTabIds?: number[];
   openIfMissing?: boolean;
-  view?: 'none' | 'snapshot' | 'interactive' | 'outline' | 'text' | 'markdown';
+  view?: 'none' | 'snapshot' | 'interactive' | 'outline' | 'text' | 'markdown' | 'links' | 'title';
   maxChars?: number;
   clientId?: string;
 }
