@@ -212,3 +212,20 @@ test('parallel one-off reads finish only their own temporary IDs', async () => {
   await daemon.handleRun({ code: `return Promise.all([1,2].map(i => tabs.read({task: 'Trial', url: 'https://example.com/' + i})))` });
   assert.deepEqual(closed.sort(), [6, 7]);
 });
+
+test('query and task restrict both list outputs in tools and scripts', async () => {
+  const rows = ['me', 'other', 'me'].map((clientId, i) => ({
+    ...tab(i + 1, clientId), url: 'https://example.org/' + i, title: i === 0 ? 'Public' : 'Unrelated',
+    task: i === 2 ? 'Other' : 'Research', active: false,
+  }));
+  const { daemon } = fixture(rows);
+  const result = await daemon.handleTabs({ action: 'list', clientId: 'me', task: 'Research' });
+  assert.deepEqual(result.data.map(t => t.tabId), [1]);
+  assert.doesNotMatch(result.text, /Unrelated/);
+  for (const filter of ['"public"', '{task:"Research",query:"example"}', '{tabId:1}']) {
+    const run = await daemon.handleRun({ clientId: 'me', code: 'return await tabs.list(' + filter + ')' });
+    assert.match(run.text, /Public/);
+    assert.doesNotMatch(run.text, /Unrelated/);
+  }
+  await assert.rejects(daemon.handleTabs({ action: 'list', task: '  ' }), /nonempty/);
+});

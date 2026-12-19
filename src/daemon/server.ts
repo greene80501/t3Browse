@@ -728,8 +728,16 @@ export class T3BrowseDaemon implements ExtensionBridge {
     if (input.keepOpen !== undefined && !['open', 'use'].includes(input.action)) throw Error('Use keep to preserve an existing tab');
     switch (closeTask ? 'finish' : input.action) {
       case 'list': {
-        const tabs = await this.call<ChromeTabInfo[]>('tabs.list');
-        return { text: this.engine.formatTabList(tabs, input.query), data: tabs };
+        const task = input.task?.trim();
+        if (input.task !== undefined && !task) throw Error('Specify a nonempty task for list');
+        const all = await this.call<ChromeTabInfo[]>('tabs.list');
+        const scoped = all.filter(t =>
+          (!task || (t.task === task && t.clientId === client.clientId)) &&
+          (input.tabId === undefined || input.tabId === t.tabId) &&
+          (input.active === undefined || input.active === t.active)
+        );
+        const matches = this.engine.filterTabs(scoped, input.query);
+        return { text: this.engine.formatTabList(matches), data: matches };
       }
 
       case 'visit':

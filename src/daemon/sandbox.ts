@@ -7,7 +7,7 @@ export type TargetArg =
   | { ref?: string; selector?: string; label?: string; text?: string; role?: string; x?: number; y?: number };
 
 export interface SandboxTabsApi {
-  list(query?: string): Promise<ToolResult>;
+  list(query?: string | Pick<TabsToolInput, 'task' | 'query' | 'tabId' | 'active'>): Promise<ToolResult>;
   visit(opts: { url: string; task?: string; view?: TabsToolInput['view']; maxChars?: number }): Promise<ToolResult>;
   open(opts: {
     url?: string;
@@ -275,7 +275,10 @@ export async function executeRunScript(
   };
 
   const tabs: SandboxTabsApi = {
-    list: (query) => ctx.handleTabs({ action: 'list', query, clientId: ctx.clientId }),
+    list: (filter) => ctx.handleTabs({
+      ...(typeof filter === 'string' ? { query: filter } : filter),
+      action: 'list', clientId: ctx.clientId,
+    }),
     visit: async (opts) => {
       const res = await ctx.handleTabs({ ...opts, action: 'visit', clientId: ctx.clientId });
       if (res.tabId !== undefined) {

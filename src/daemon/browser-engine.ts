@@ -4077,7 +4077,7 @@ export class BrowserEngine {
       : input.action);
   }
 
-  public formatTabList(tabs: ChromeTabInfo[], query?: string): string {
+  public filterTabs(tabs: ChromeTabInfo[], query?: string): ChromeTabInfo[] {
     let filtered = tabs;
     if (query?.trim()) {
       const q = query.trim().toLowerCase();
@@ -4090,6 +4090,11 @@ export class BrowserEngine {
       );
     }
 
+    return filtered;
+  }
+
+  public formatTabList(tabs: ChromeTabInfo[], query?: string): string {
+    const filtered = this.filterTabs(tabs, query);
     if (filtered.length === 0) return '(no matching Chrome tabs)';
 
     return filtered
