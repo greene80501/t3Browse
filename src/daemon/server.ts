@@ -730,7 +730,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
       case 'list': {
         const task = input.task?.trim();
         if (input.task !== undefined && !task) throw Error('Specify a nonempty task for list');
-        const all = await this.call<ChromeTabInfo[]>('tabs.list');
+        const all = await this.call<ChromeTabInfo[]>('tabs.list', { task, clientId: client.clientId });
         const scoped = all.filter(t =>
           (!task || (t.task === task && t.clientId === client.clientId)) &&
           (input.tabId === undefined || input.tabId === t.tabId) &&
@@ -751,7 +751,9 @@ export class T3BrowseDaemon implements ExtensionBridge {
         const task = input.task?.trim() || 'Agent';
         scope?.tasks.add(task);
         const reading = input.action === 'visit';
-        const candidate = reading ? (await this.call<ChromeTabInfo[]>('tabs.list')).find(t =>
+        const candidate = reading ? (await this.call<ChromeTabInfo[]>('tabs.list', {
+          task, clientId: client.clientId, readingOnly: true,
+        })).find(t =>
           t.reading && !t.keepOpen && !t.active && !t.pinned && t.ownership === 'owned' &&
           t.task === task && t.clientId === client.clientId &&
           (this.activeOperations.get(t.tabId) ?? 0) === (scope?.held.has(t.tabId) ? 1 : 0) &&

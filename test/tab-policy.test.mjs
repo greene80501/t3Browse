@@ -11,7 +11,7 @@ function fixture() {
   const code = buildSync({
     stdin: { contents: source + `
       stateLoaded = true;
-      module.exports = { state, preserveOnTakeover, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
+      module.exports = { state, listTabs, preserveOnTakeover, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
     `, loader: 'ts', resolveDir: 'src/extension' },
     write: false, bundle: true, platform: 'node', format: 'cjs',
   }).outputFiles[0].text;
@@ -182,4 +182,21 @@ test('stop automatic removal after three Chrome failures and allow explicit retr
   assert.equal(f.state.ownedTabs[1].closeFailures, 3);
   f.chrome.tabs.remove = remove;
   assert.deepEqual((await f.closeTabs(args)).closed, [1]);
+});
+
+test('visiting a task avoids enumerating unrelated Chrome tabs and groups', async () => {
+  const f = fixture();
+  const fetched = [];
+  f.chrome.tabs.query = async () => assert.fail('queried all tabs');
+  f.chrome.tabGroups.query = async () => assert.fail('queried all groups');
+  f.chrome.tabs.get = async id => { fetched.push(id); return f.tabs.get(id); };
+  f.state.ownedTabs[1].reading = true;
+  f.state.ownedTabs[2] = { ...f.state.ownedTabs[1], clientId: 'two' };
+  f.state.ownedTabs[3] = { ...f.state.ownedTabs[1], keepOpen: true };
+  f.state.ownedTabs[4] = { ...f.state.ownedTabs[1], task: 'other' };
+  f.state.borrowedTabs[5] = { task: 'Search', clientId: 'one' };
+  const rows = await f.listTabs({ task: 'Search', clientId: 'one', readingOnly: true });
+  assert.deepEqual(rows.map(row => row.tabId), [1]);
+  assert.deepEqual(fetched, [1]);
+  assert.ok(f.state.ownedTabs[2]);
 });

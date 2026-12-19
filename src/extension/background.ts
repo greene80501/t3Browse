@@ -701,8 +701,27 @@ function toTabInfo(tab: chrome.tabs.Tab, groupMap: Map<number, chrome.tabGroups.
   };
 }
 
-async function listTabs(): Promise<ChromeTabInfo[]> {
+async function listTabs(params: Record<string, unknown> = {}): Promise<ChromeTabInfo[]> {
   await loadState();
+  // Lookup known task IDs directly. Never send unrelated titles and URLs for a reading visit.
+  if (typeof params.task === 'string' && params.task) {
+    const clientId = owner(params);
+    const ids = Object.entries(state.ownedTabs)
+      .filter(([, rec]) => rec.task === params.task && rec.clientId === clientId &&
+        (!params.readingOnly || (rec.reading && !rec.keepOpen)))
+      .map(([id]) => Number(id));
+    if (!params.readingOnly) {
+      for (const [id, rec] of Object.entries(state.borrowedTabs)) {
+        if (rec.task === params.task && rec.clientId === clientId) ids.push(Number(id));
+      }
+    }
+    if (!ids.length) return [];
+    const tabs = await Promise.all(ids.map(id => chrome.tabs.get(id).catch(() => undefined)));
+    const groups = params.readingOnly ? new Map() : await getGroupMap();
+    return tabs.filter((t): t is chrome.tabs.Tab => Boolean(t))
+      .sort((a, b) => a.windowId - b.windowId || a.index - b.index)
+      .map(t => toTabInfo(t, groups));
+  }
   const [tabs, groupMap] = await Promise.all([chrome.tabs.query({}), getGroupMap()]);
   // Prune stale owned/borrowed records for tabs that no longer exist
   const liveIds = new Set(tabs.map((t) => String(t.id)));
@@ -1592,7 +1611,7 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
     let result: unknown;
     switch (req.method) {
       case 'tabs.list':
-        result = await listTabs();
+        result = await listTabs(params);
         break;
       case 'tabs.visit':
         result = await visitReadingTab(params);
