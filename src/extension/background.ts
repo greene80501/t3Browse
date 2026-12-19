@@ -913,25 +913,30 @@ async function attachUserTab(params: Record<string, unknown>): Promise<ChromeTab
   return toTabInfo(freshTab, groupMap);
 }
 
-async function safelyRemoveOwnedTab(tabId: number): Promise<boolean> {
+async function safelyRemoveOwnedTab(tabId: number, includeKeepOpen: boolean): Promise<'closed' | 'missing' | 'failed' | 'kept'> {
   const key = String(tabId);
-  await detachDebugger(tabId);
-  delete state.ownedTabs[key];
-  await saveState();
-
-  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
-  if (!tab) return false;
-
-  // Never quit Chrome by closing the very last tab
-  const allTabs = await chrome.tabs.query({});
-  if (allTabs.length <= 1) {
-    await chrome.tabs.create({ windowId: tab.windowId, active: false }).catch(() => undefined);
+  const record = state.ownedTabs[key];
+  if (!record) return 'missing';
+  const protectedNow = () => state.ownedTabs[key] !== record || (record.keepOpen && !includeKeepOpen);
+  try {
+    await detachDebugger(tabId);
+    const allTabs = await chrome.tabs.query({});
+    const tab = allTabs.find(t => t.id === tabId);
+    if (tab) {
+      if (protectedNow()) return 'kept';
+      if (allTabs.length === 1) await chrome.tabs.create({ windowId: tab.windowId, active: false });
+      await ungroupBeforeClose([tab]);
+      if (protectedNow()) return 'kept';
+      await chrome.tabs.remove(tabId);
+      if ((await chrome.tabs.query({})).some(t => t.id === tabId)) return 'failed';
+    }
+    if (state.ownedTabs[key] === record) delete state.ownedTabs[key];
+    await saveState();
+    return tab ? 'closed' : 'missing';
+  } catch {
+    // Keep ownership until Chrome confirms removal. The next cleanup can retry.
+    return 'failed';
   }
-
-  await ungroupBeforeClose([tab]);
-  await chrome.tabs.remove(tabId).catch(() => undefined);
-  await updateBadge();
-  return true;
 }
 
 /**
@@ -945,17 +950,18 @@ async function ungroupBeforeClose(tabs: chrome.tabs.Tab[]): Promise<void> {
     .filter((t) => t.id !== undefined && t.groupId !== undefined && t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE)
     .map((t) => t.id as number);
   if (grouped.length === 0) return;
-  await chrome.tabs.ungroup(grouped as [number, ...number[]]).catch(() => undefined);
+  await chrome.tabs.ungroup(grouped as [number, ...number[]]);
 }
 
-async function closeTabs(params: Record<string, unknown>): Promise<{ closed: number[]; detached: number[] }> {
+async function closeTabs(params: Record<string, unknown>): Promise<{ closed: number[]; detached: number[]; failed: number[]; missing: number[] }> {
   await loadState();
   const rawIds = Array.isArray(params.tabIds)
     ? params.tabIds.map(Number)
     : params.tabId !== undefined
       ? [Number(params.tabId)]
       : [];
-  const forceCloseUserTab = Boolean(params.forceCloseUserTab ?? false);
+  const failed: number[] = [];
+  const missing: number[] = [];
 
   const closed: number[] = [];
   const detached: number[] = [];
@@ -964,13 +970,13 @@ async function closeTabs(params: Record<string, unknown>): Promise<{ closed: num
     if (!Number.isInteger(tabId)) continue;
     const key = String(tabId);
     const isOwned = Boolean(state.ownedTabs[key]);
-    if (isOwned || forceCloseUserTab) {
+    if (isOwned) {
       if (state.borrowedTabs[key]) {
         delete state.borrowedTabs[key];
         await saveState();
       }
-      const didClose = await safelyRemoveOwnedTab(tabId);
-      if (didClose) closed.push(tabId);
+      const outcome = await safelyRemoveOwnedTab(tabId, true);
+      (outcome === 'closed' ? closed : outcome === 'missing' ? missing : failed).push(tabId);
     } else {
       // Borrowed or user tab: NEVER close by default — only detach cleanly!
       await detachDebugger(tabId);
@@ -984,7 +990,7 @@ async function closeTabs(params: Record<string, unknown>): Promise<{ closed: num
 
   await pruneEmptyTaskGroups();
   await updateBadge();
-  return { closed, detached };
+  return { closed, detached, failed, missing };
 }
 
 async function releaseTabs(params: Record<string, unknown>): Promise<{ released: number[] }> {
@@ -1010,21 +1016,24 @@ async function releaseTabs(params: Record<string, unknown>): Promise<{ released:
   return { released };
 }
 
-async function finishTask(params: Record<string, unknown>): Promise<{ closedOwned: number[]; detachedBorrowed: number[] }> {
+async function finishTask(params: Record<string, unknown>): Promise<{ closedOwned: number[]; detachedBorrowed: number[]; kept: number[]; failed: number[]; missing: number[] }> {
   await loadState();
   const task = typeof params.task === 'string' && params.task.trim() ? params.task.trim() : undefined;
   const explicitIds = Array.isArray(params.tabIds) ? new Set(params.tabIds.map(Number)) : undefined;
   const includeKeepOpen = Boolean(params.includeKeepOpen ?? false);
 
   const ownedToClose: number[] = [];
+  const kept: number[] = [];
+  const failed: number[] = [];
+  const missing: number[] = [];
   const borrowedToDetach: number[] = [];
 
   for (const [idStr, rec] of Object.entries(state.ownedTabs)) {
     const id = Number(idStr);
     const matchesTask = task ? rec.task === task : !explicitIds;
     const matchesExplicit = explicitIds ? explicitIds.has(id) : false;
-    if ((matchesTask || matchesExplicit) && (includeKeepOpen || !rec.keepOpen)) {
-      ownedToClose.push(id);
+    if (matchesTask || matchesExplicit) {
+      (includeKeepOpen || !rec.keepOpen ? ownedToClose : kept).push(id);
     }
   }
 
@@ -1037,16 +1046,10 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
     }
   }
 
-  // Ungroup the whole task group in one step first, so Chrome deletes it (tab strip AND the
-  // Saved Tab Groups bookmarks bar) instead of keeping it as a closed saved group.
-  const liveOwned = (await Promise.all(ownedToClose.map((id) => chrome.tabs.get(id).catch(() => undefined))))
-    .filter((t): t is chrome.tabs.Tab => Boolean(t));
-  await ungroupBeforeClose(liveOwned);
-
   const closedOwned: number[] = [];
   for (const tabId of ownedToClose) {
-    const ok = await safelyRemoveOwnedTab(tabId);
-    if (ok) closedOwned.push(tabId);
+    const outcome = await safelyRemoveOwnedTab(tabId, includeKeepOpen);
+    ({ closed: closedOwned, missing, failed, kept })[outcome].push(tabId);
   }
 
   const detachedBorrowed: number[] = [];
@@ -1066,7 +1069,7 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
   await saveState();
   await pruneEmptyTaskGroups();
   await updateBadge();
-  return { closedOwned, detachedBorrowed };
+  return { closedOwned, detachedBorrowed, kept, failed, missing };
 }
 
 async function pruneEmptyTaskGroups(): Promise<void> {

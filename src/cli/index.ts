@@ -587,7 +587,6 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       collapsed: boolFlag(flags.collapsed),
       keepOpen: boolFlag(flags['keep-open']) ?? boolFlag(flags.keepOpen),
       openIfMissing: boolFlag(flags['open-if-missing']) ?? boolFlag(flags.openIfMissing),
-      forceCloseUserTab: boolFlag(flags.force),
       view: strFlag(flags.view),
       maxChars: numFlag(flags['max-chars']) ?? numFlag(flags.maxChars),
     };

@@ -49,3 +49,24 @@ test('ungroup owned tabs before removal without ungrouping user tabs', async () 
     assert.equal(f.tabs.get(2).groupId, 33);
   }
 });
+
+test('failed and unconfirmed removals stay tracked for retry', async () => {
+  for (const failure of ['throw', 'ignored', 'ungroup']) {
+    const f = fixture();
+    const original = { ...f.chrome.tabs };
+    if (failure === 'ungroup') f.chrome.tabs.ungroup = async () => { throw Error('busy'); };
+    else f.chrome.tabs.remove = async () => { if (failure === 'throw') throw Error('busy'); };
+    const args = { clientId: 'one', tabIds: [1] };
+    assert.deepEqual((await f.finishTask(args)).failed, [1]);
+    assert.ok(f.state.ownedTabs[1]);
+    Object.assign(f.chrome.tabs, original);
+    assert.deepEqual((await f.finishTask(args)).closedOwned, [1]);
+    assert.equal(f.state.ownedTabs[1], undefined);
+  }
+});
+
+test('force options never close user tabs', async () => {
+  const f = fixture();
+  await f.closeTabs({ clientId: 'one', tabIds: [2], forceCloseUserTab: true });
+  assert.ok(f.tabs.has(2));
+});

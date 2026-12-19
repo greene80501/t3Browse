@@ -684,15 +684,16 @@ export class T3BrowseDaemon implements ExtensionBridge {
         }
         const targetId = input.tabId ?? client.currentTabId;
         if (targetId === undefined) throw new Error('close requires tabId (no active tab selected)');
-        const res = await this.call<{ closed: number[]; detached: number[] }>('tabs.close', {
+        const res = await this.call<{ closed: number[]; detached: number[]; failed?: number[]; missing?: number[] }>('tabs.close', {
           tabIds: [targetId],
-          forceCloseUserTab: input.forceCloseUserTab ?? false,
         });
+        if (res.failed?.length) throw new Error(`Chrome did not close tab #${targetId}. It remains tracked for retry.`);
         client.ownedTabIds.delete(targetId);
         client.borrowedTabIds.delete(targetId);
         if (client.currentTabId === targetId) client.currentTabId = undefined;
         this.tabTouchTimes.delete(targetId);
 
+        if (res.missing?.length) return { text: `Tab #${targetId} is already gone.`, data: res };
         if (res.closed.length > 0) {
           return { text: `Closed agent tab #${res.closed.join(', #')}`, data: res };
         }
@@ -723,12 +724,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
         const tabIds = !task
           ? [...client.ownedTabIds, ...client.borrowedTabIds]
           : undefined;
-        const res = await this.call<{ closedOwned: number[]; detachedBorrowed: number[] }>('tabs.finishTask', {
+        const res = await this.call<{ closedOwned: number[]; detachedBorrowed: number[]; kept?: number[]; failed?: number[]; missing?: number[] }>('tabs.finishTask', {
           task,
           tabIds,
           includeKeepOpen: false,
         });
-        for (const id of res.closedOwned) {
+        for (const id of [...res.closedOwned, ...(res.missing ?? [])]) {
           client.ownedTabIds.delete(id);
           this.tabTouchTimes.delete(id);
           if (client.currentTabId === id) client.currentTabId = undefined;
@@ -740,10 +741,13 @@ export class T3BrowseDaemon implements ExtensionBridge {
         }
         if (task) client.tasks.delete(task);
         const parts: string[] = [];
-        if (res.closedOwned.length > 0) parts.push(`closed ${res.closedOwned.length} owned tab(s) & removed empty group`);
+        if (res.closedOwned.length > 0) parts.push(`closed ${res.closedOwned.length} owned tab(s)`);
+        if (res.kept?.length) parts.push(`kept #${res.kept.join(', #')}`);
+        if (res.missing?.length) parts.push(`already gone #${res.missing.join(', #')}`);
+        if (res.failed?.length) parts.push(`failed to close #${res.failed.join(', #')} (still tracked)`);
         if (res.detachedBorrowed.length > 0) parts.push(`detached ${res.detachedBorrowed.length} borrowed user tab(s) (left open)`);
         return {
-          text: parts.length ? `Finished${task ? ` "${task}"` : ''}: ${parts.join('; ')}.` : 'Nothing open to clean up.',
+          text: parts.length ? `${res.failed?.length ? 'Incomplete cleanup' : 'Finished'}${task ? ` "${task}"` : ''}: ${parts.join('; ')}.` : 'Nothing open to clean up.',
           data: res,
         };
       }

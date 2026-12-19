@@ -212,7 +212,6 @@ export interface TabsToolInput {
   collapsed?: boolean;
   keepOpen?: boolean;
   openIfMissing?: boolean;
-  forceCloseUserTab?: boolean;
   view?: 'none' | 'snapshot' | 'interactive' | 'outline' | 'text' | 'markdown';
   maxChars?: number;
   clientId?: string;
