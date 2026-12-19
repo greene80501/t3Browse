@@ -683,6 +683,14 @@ test('MCP stdio server supports standard (5 tools), ultra (2 tools), and granula
   assert.notEqual(actTool.inputSchema.properties.steps.items.additionalProperties, false, 'act steps must allow passthrough optional keys');
 
   const gran = await queryMcpTools(['--tools=granular']);
+  for (const profile of [std, ultra, gran]) {
+    const instructions = profile.initRes.result.instructions;
+    for (const action of ['visit', 'keep', 'finish']) assert.ok(instructions.includes('action:"' + action + '"'));
+    const schema = profile.listRes.result.tools.find(t => t.name === 'tabs').inputSchema;
+    assert.ok(schema.properties.action.enum.includes('keep'));
+    assert.ok(schema.properties.action.enum.includes('visit'));
+    assert.ok(schema.properties.keepTabIds);
+  }
   const granNames = gran.listRes.result.tools.map((t) => t.name).sort();
   assert.ok(granNames.includes('read_page_outline'));
   assert.ok(granNames.includes('read_page_text'));

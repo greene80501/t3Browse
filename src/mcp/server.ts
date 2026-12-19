@@ -13,27 +13,19 @@ import type { ToolResult } from '../shared/protocol.js';
 export type McpToolsMode = 'standard' | 'ultra' | 'granular';
 
 function buildInstructions(toolsMode: McpToolsMode): string {
-  if (toolsMode === 'ultra') {
-    return [
-      't3Browse drives the user’s real Chrome (logins & tabs). Call `tabs` directly (auto-starts daemon & waits for Chrome).',
-      'New tabs: `tabs({action:"open",url,task,view:"outline"|"snapshot"})`; `tabs({action:"finish",task})` when done.',
-      'User tabs: `tabs({action:"use",url|active:true,view})` stays in place (never regroups/closes).',
-      'Use `run` with `page` (outline,readPageText,readMarkdown,readSectionHtml,readTables,readLinks,find,snapshot,diff,click,clickText,fill,fillLabel,select,scroll,wait,screenshot,pdf,console,network,eval,resize,emulate) & `tabs`.',
-    ].join('\n');
-  }
-  if (toolsMode === 'granular') {
-    return [
-      't3Browse drives the user’s real Chrome (logins & tabs). Call `tabs` directly (skip `manage status`).',
-      'New tabs: `tabs({action:"open",url,task,view:"outline"})`; `tabs({action:"finish",task})` when done.',
-      'User tabs: `tabs({action:"use",url|active:true,view:"outline"})` stays in place (never regroups/closes).',
-      'Read progressively: `read_page_outline` -> `read_page_text`/`read_page_markdown`/`read_section_html`/`read_tables`/`read_links`/`find_in_page` on chosen `section`.',
-    ].join('\n');
-  }
+  const reading = toolsMode === 'ultra'
+    ? 'Use run with page and tabs. Use tabs.visit for sequential reads and tabs.read for independent one-off reads.'
+    : toolsMode === 'granular'
+      ? 'Start with read_page_outline and use the dedicated reader for each section.'
+      : 'Start with outline, read relevant sections, then use snapshot and batched act steps.';
   return [
-    't3Browse drives the user’s real Chrome (logins & tabs). Call `tabs` directly (auto-starts daemon & waits for Chrome; skip `manage status`).',
-    'New tabs: `tabs({action:"open",url,task,view:"outline"|"snapshot"})`; `tabs({action:"finish",task})` when done.',
-    'User tabs: `tabs({action:"use",url|active:true,view})` stays in place (never regroups/closes).',
-    'Read progressively: `view({mode:"outline"})` -> `view({mode:"text"|"markdown"|"html"|"tables"|"links"|"snapshot",section:"s1"})` or `mode:"find"`. Batch `act` (supports `ref`/`selector`/`text`/`label`) or use `run`.',
+    't3Browse controls real Chrome. Call tabs directly without checking status.',
+    'For sequential reads use tabs({action:"visit",url,task,view:"outline"}) with one task name. Use open only for separate tabs. Close extras immediately.',
+    'Use tabs({action:"use",tabId}) for user tabs. Never move or close them. Release only borrowed tabs.',
+    'On a keep request call tabs({action:"keep",tabId}) immediately, or keep by task for the whole group. Verify kept IDs.',
+    'Always finish with tabs({action:"finish",task}) and check leftovers. Only explicit user requests to close override keep via close by tabId or task.',
+    'Prefer DOM actions. If debugger access is blocked, try a quiet alternative. Respect pause and protected sites.',
+    reading,
   ].join('\n');
 }
 

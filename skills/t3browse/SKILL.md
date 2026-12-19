@@ -1,11 +1,11 @@
 ---
 name: t3browse
-description: Control the user's real Google Chrome (signed-in sessions, existing open tabs, named task tab groups, Hybrid Quiet Mode with zero debugging bar) via the `t3browse` MCP server. Use when a task needs live Chrome logins/cookies/SSO, the user's already-open Chrome tabs, cross-provider browser automation in T3 Code, or token-efficient page reading and scraping.
+description: Control the user's real Google Chrome (signed-in sessions, existing open tabs, reusable reading tabs, optional groups and debugger approval) via the `t3browse` MCP server. Use when a task needs live Chrome logins/cookies/SSO, the user's already-open Chrome tabs, cross-provider browser automation in T3 Code, or token-efficient page reading and scraping.
 ---
 
 # t3Browse — Real Chrome for T3 Code & MCP Agents
 
-`t3browse` connects directly to the user's running Google Chrome window over a local daemon + MV3 extension. It preserves live logins and cookies, keeps agent-created tabs in named Chrome tab groups, leaves user tabs untouched in place, and runs everyday reading and DOM actions silently in Hybrid Quiet Mode with no debugging banner.
+t3Browse uses the running Chrome profile. It can read signed-in pages and control tabs. Chrome shows a banner if the user approves a debugger operation.
 
 ## Choosing between `t3browse` and T3 Code's built-in `preview_*`
 
@@ -20,9 +20,16 @@ description: Control the user's real Google Chrome (signed-in sessions, existing
 
 1. **Start with `tabs` directly on turn 1.** Do not call `manage({ action: "status" })` first — `tabs` auto-starts the local daemon and waits for Chrome to connect.
 2. **Reuse the user's open tabs in place.** Call `tabs({ action: "use", url, view: "outline" })` or `tabs({ action: "use", active: true, view: "outline" })`. Never move, regroup, or close the user's own tabs.
-3. **Group and clean up agent tabs.** Open new pages with `tabs({ action: "open", url, task: "<short-task-name>", view: "outline" })`. Call `tabs({ action: "finish", task: "<short-task-name>" })` as soon as the task is done.
+3. **Manage task tabs.** Pick a short, unique task name and reuse it for the whole task.
+   - For sequential reading, call `tabs({action:"visit",url,task,view:"outline"})` for each destination. Use `open` only when separate pages must stay open. If an older tool lacks `visit`, open one background tab and navigate it with `act` and `goto`.
+   - For independent parallel reads inside `run`, use `tabs.read({url,task,view:"outline"})`. Each tab closes after its read. Use `tabs.visit({url,task})` for sequential reads.
+   - Close each temporary extra as soon as its last operation finishes. Use `tabs({action:"close",tabId})` for that exact tab. Use `release` only for a borrowed tab.
+   - On a keep request, immediately call `tabs({action:"keep",tabId})` for the original tab, or `tabs({action:"keep",task})` for a whole group. Verify the kept IDs. Use `keepOpen:true` on open if known in advance. Never navigate a kept tab for unrelated work.
+   - On success, error or cancellation call `tabs({action:"finish",task})`. To retain specific results in the same call, pass `keepTabIds:[id]`. Check the returned IDs and verify leftovers with `list`. Report unresolved failures.
+   - If the user explicitly asks to close a kept tab or the entire task, stop work on it and use `close` by tab ID or task. Verify removal. Never reopen it unless asked.
+   - Prefer DOM reads, ordinary links and viewport text. If a read-only link would open another tab, use its verified HTTP or HTTPS destination in `visit`. Preserve form actions, downloads and sign-in flows. Never approve debugger requests yourself.
 4. **Read progressively (saves 95%+ tokens):**
-   - Start with `outline` (inline on `tabs open`/`use` or via `view({ mode: "outline" })`).
+   - Start with `outline` (inline on `visit`, `open` or `use` or via `view({ mode: "outline" })`).
    - Fetch only the relevant section with `view({ mode: "text" | "markdown" | "tables" | "links" | "html", section: "s1" })`, or search with `view({ mode: "find", find: "..." })`, or pull structured JSON in one call with `view({ mode: "extract", schema: { ... } })`.
    - Use `view({ mode: "snapshot" })` when you need interactive `[eN]` refs for clicking or filling.
 5. **Batch actions and prefer semantic targets.** Combine sequential steps in one `act({ steps: [...] })` call (it returns a compact `diff` automatically). Target elements by `[eN]` ref, `label`, `role`, `text`, or CSS `selector` instead of raw `x`/`y` coordinates.
