@@ -41,6 +41,7 @@ export interface RunSandboxContext {
   engine: BrowserEngine;
   handleTabs: (input: TabsToolInput) => Promise<ToolResult>;
   getCurrentTabId: () => number | undefined;
+  holdTab: (id: number) => void;
   setCurrentTabId: (id: number) => void;
   tabStateStore: Map<number, Record<string, unknown>>;
 }
@@ -64,6 +65,7 @@ export async function executeRunScript(
         'No active tab selected in this run. Call `await tabs.open({ url, task })` or `await tabs.use({ url })` first.',
       );
     }
+    ctx.holdTab(activeTabId);
     return activeTabId;
   };
 

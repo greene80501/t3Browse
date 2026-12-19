@@ -485,6 +485,26 @@ export class T3BrowseDaemon implements ExtensionBridge {
     });
   }
 
+  private beginOperation(tabId: number): () => void {
+    this.activeOperations.set(tabId, (this.activeOperations.get(tabId) ?? 0) + 1);
+    this.touchTab(tabId);
+    return () => {
+      const remaining = this.activeOperations.get(tabId)! - 1;
+      if (remaining) this.activeOperations.set(tabId, remaining);
+      else this.activeOperations.delete(tabId);
+      this.touchTab(tabId);
+    };
+  }
+
+  private async withTabOperation<T>(tabId: number, operation: () => Promise<T>): Promise<T> {
+    const end = this.beginOperation(tabId);
+    try {
+      return await operation();
+    } finally {
+      end();
+    }
+  }
+
   private forgetTrackedTab(id: number, meta: TrackedTab): void {
     if (this.tabTouchTimes.get(id) !== meta) return;
     this.tabTouchTimes.delete(id);
@@ -662,10 +682,11 @@ export class T3BrowseDaemon implements ExtensionBridge {
         client.currentTabId = info.tabId;
         client.ownedTabIds.add(info.tabId);
         client.tasks.add(task);
-        this.touchTab(info.tabId, 'owned', input.keepOpen ?? false, client.clientId);
+        this.touchTab(info.tabId, 'owned', info.keepOpen ?? input.keepOpen ?? false, client.clientId);
 
         if (url !== 'about:blank' && !(info.status === 'complete' && info.url && info.url !== 'about:blank')) {
-          await this.engine.waitForLoadState(info.tabId, 'domcontentloaded', 3000, true).catch(() => undefined);
+          await this.withTabOperation(info.tabId, () =>
+            this.engine.waitForLoadState(info.tabId, 'domcontentloaded', 3000, true)).catch(() => undefined);
         }
 
         let text = `Opened owned tab #${info.tabId} in tab group "${info.groupTitle ?? task}" (${compactDisplayUrl(info.url)})`;
@@ -674,7 +695,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
             input.view === 'interactive'
               ? { mode: 'snapshot', interactiveOnly: true, maxChars: input.maxChars }
               : { mode: input.view, maxChars: input.maxChars };
-          const viewRes = await this.engine.view(info.tabId, viewOpts);
+          const viewRes = await this.withTabOperation(info.tabId, () => this.engine.view(info.tabId, viewOpts));
           if (viewRes.text) text += `\n\n${viewRes.text}`;
         }
 
@@ -731,7 +752,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
             input.view === 'interactive'
               ? { mode: 'snapshot', interactiveOnly: true, maxChars: input.maxChars }
               : { mode: input.view, maxChars: input.maxChars };
-          const viewRes = await this.engine.view(attached.tabId, viewOpts);
+          const viewRes = await this.withTabOperation(attached.tabId, () => this.engine.view(attached.tabId, viewOpts));
           if (viewRes.text) text += `\n\n${viewRes.text}`;
         }
 
@@ -855,7 +876,6 @@ export class T3BrowseDaemon implements ExtensionBridge {
       );
     }
     client.currentTabId = id;
-    this.touchTab(id);
     return id;
   }
 
@@ -865,7 +885,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
       return await this.engine.viewDownloads({ filter: input.filter, limit: input.limit });
     }
     const tabId = this.resolveTabForClient(input.tabId, client);
-    return await this.engine.view(tabId, input);
+    return await this.withTabOperation(tabId, () => this.engine.view(tabId, input));
   }
 
   public async handleAct(input: ActToolInput): Promise<ToolResult> {
@@ -884,27 +904,40 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
 
     const defaultReturnView = steps.every((s) => s.action === 'eval' || s.action === 'wait') ? 'none' : 'diff';
-    return await this.engine.act(tabId, steps, input.returnView ?? defaultReturnView);
+    return await this.withTabOperation(tabId, () => this.engine.act(tabId, steps, input.returnView ?? defaultReturnView));
   }
 
   public async handleRun(input: RunToolInput): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
-    return await executeRunScript(
-      input.code,
-      {
-        tabId: input.tabId,
-        clientId: client.clientId,
-        engine: this.engine,
-        handleTabs: (t) => this.handleTabs(t),
-        getCurrentTabId: () => client.currentTabId,
-        setCurrentTabId: (id) => {
-          client.currentTabId = id;
-          this.touchTab(id);
+    // A run can switch tabs and still be awaiting earlier page operations in parallel.
+    const held = new Map<number, () => void>();
+    let finished = false;
+    const hold = (id: number) => {
+      if (finished) throw new Error('This run has ended.');
+      if (!held.has(id)) held.set(id, this.beginOperation(id));
+    };
+    try {
+      return await executeRunScript(
+        input.code,
+        {
+          tabId: input.tabId,
+          clientId: client.clientId,
+          engine: this.engine,
+          handleTabs: (t) => this.handleTabs(t),
+          getCurrentTabId: () => client.currentTabId,
+          holdTab: hold,
+          setCurrentTabId: (id) => {
+            hold(id);
+            client.currentTabId = id;
+          },
+          tabStateStore: this.tabStateStore,
         },
-        tabStateStore: this.tabStateStore,
-      },
-      input.timeoutMs ?? 60_000,
-    );
+        input.timeoutMs ?? 60_000,
+      );
+    } finally {
+      finished = true;
+      for (const end of held.values()) end();
+    }
   }
 
   public async handleManage(input: ManageToolInput): Promise<ToolResult> {
@@ -952,7 +985,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
 
     const tabId = this.resolveTabForClient(input.tabId, client);
-    return await this.engine.manageTab(tabId, input);
+    return await this.withTabOperation(tabId, () => this.engine.manageTab(tabId, input));
   }
 
   // ── Human-Only Safety Controls (CLI & Popup only — NEVER exposed via MCP or run sandbox) ──

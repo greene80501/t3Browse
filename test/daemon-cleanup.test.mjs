@@ -55,6 +55,28 @@ test('idle cleanup retries transport errors and partial failures without repeati
   assert.equal(daemon.tabTouchTimes.get(4).keepOpen, true);
 });
 
+test('sandbox reads and overlapping operations hold a tab until the last operation completes', async () => {
+  const { daemon, requests } = fixture([tab(1, 'a')]);
+  await daemon.reconcileTabs();
+  const complete = [];
+  daemon.engine.view = () => new Promise(resolve => complete.push(() => resolve({ text: 'done' })));
+  const run = daemon.handleRun({ clientId: 'a', tabId: 1, code: 'return await page.outline()' });
+  const view = daemon.handleView({ clientId: 'a', tabId: 1, mode: 'outline' });
+  assert.equal(complete.length, 2);
+  complete[1]();
+  await view;
+  daemon.tabTouchTimes.get(1).lastUsedAt = 0;
+  await daemon.runSweep();
+  assert.equal(requests.length, 0);
+  complete[0]();
+  await run;
+  await daemon.runSweep();
+  assert.equal(requests.length, 0);
+  daemon.tabTouchTimes.get(1).lastUsedAt = 0;
+  await daemon.runSweep();
+  assert.deepEqual(requests.map(r => r.tabIds), [[1]]);
+});
+
 test('adopted tabs keep the explicit or inherited retention flag during idle cleanup', async () => {
   const { daemon, requests } = fixture([tab(1, 'a', 'owned', true)]);
   await daemon.reconcileTabs();
