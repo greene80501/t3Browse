@@ -455,6 +455,7 @@ async function connect(): Promise<void> {
       version: manifest.version,
       userAgent: navigator.userAgent,
       capabilities: {
+        scopedTabs: true,
         debuggerConsent: true,
         scriptingOps: typeof chrome.scripting?.executeScript === 'function',
         scriptingFrames:

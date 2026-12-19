@@ -181,3 +181,17 @@ test('run failure and cancellation clean only newly opened temporary tabs and bl
     assert.equal(cleanup.includeKeepOpen, false);
   }
 });
+
+test('an old worker never receives an owner-scoped cleanup or keep selection', async () => {
+  const daemon = new T3BrowseDaemon({ token: 'test', writeStateFile: false });
+  daemon.isConnected = () => true;
+  daemon.sendToExtension = () => assert.fail('sent unsafe request');
+  await assert.rejects(daemon.call('tabs.finishTask', { task: 'Search', keepTabIds: [5] }), /Reload/);
+});
+
+test('direct tab IDs cannot bypass task ownership', async () => {
+  const { daemon } = fixture([tab(1, 'other')]);
+  await daemon.reconcileTabs();
+  await assert.rejects(daemon.handleView({ tabId: 1, clientId: 'a' }), /another task/);
+  await assert.rejects(daemon.handleRun({ tabId: 1, clientId: 'a', code: 'return page.outline()' }), /another task/);
+});

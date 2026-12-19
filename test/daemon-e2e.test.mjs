@@ -67,7 +67,7 @@ class MockChromeExtension {
           JSON.stringify({
             type: 'hello',
             token: overrideToken,
-            capabilities: { debuggerConsent: true },
+            capabilities: { scopedTabs: true, debuggerConsent: true },
             extensionId: PINNED_EXTENSION_ID,
             version: '0.1.0',
           }),
@@ -1179,7 +1179,7 @@ test('Hybrid Quiet Mode runs reading, active screenshots, navigation, and DOM ac
             token,
             extensionId: PINNED_EXTENSION_ID,
             version: '0.1.0',
-            capabilities: { debuggerConsent: true, scriptingOps: true },
+            capabilities: { scopedTabs: true, debuggerConsent: true, scriptingOps: true },
           }),
         );
       });
@@ -1660,7 +1660,7 @@ test('Quiet Mode cross-origin iframes run snapshot, text, markdown, fill, select
             token,
             extensionId: PINNED_EXTENSION_ID,
             version: '0.1.0',
-            capabilities: { debuggerConsent: true, scriptingOps: true, scriptingFrames: true },
+            capabilities: { scopedTabs: true, debuggerConsent: true, scriptingOps: true, scriptingFrames: true },
           }),
         );
       });
@@ -1971,7 +1971,7 @@ test('Push 4 safety controls: human-only /safety/* endpoints, presets, last-10 a
       });
       ext.ws = ws;
       ws.on('open', () => {
-        ws.send(JSON.stringify({ type: 'hello', token, extensionId: PINNED_EXTENSION_ID, version: '0.1.0', capabilities: { debuggerConsent: true } }));
+        ws.send(JSON.stringify({ type: 'hello', token, extensionId: PINNED_EXTENSION_ID, version: '0.1.0', capabilities: { scopedTabs: true, debuggerConsent: true } }));
       });
       ws.on('message', (raw) => {
         const msg = JSON.parse(raw.toString('utf8'));

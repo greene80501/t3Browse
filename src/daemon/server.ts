@@ -105,7 +105,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     extensionId?: string;
     version?: string;
     userAgent?: string;
-    capabilities?: { debuggerConsent?: boolean; scriptingOps?: boolean; scriptingFrames?: boolean };
+    capabilities?: { scopedTabs?: boolean; debuggerConsent?: boolean; scriptingOps?: boolean; scriptingFrames?: boolean };
   } = {};
   private extWaiters: Array<{ resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
 
@@ -433,6 +433,11 @@ export class T3BrowseDaemon implements ExtensionBridge {
     await this.waitForExtension(45_000);
     if (!this.isConnected()) {
       throw new Error('Chrome extension is not connected.');
+    }
+    // Older workers ignore clientId and keepTabIds. Do not let them broaden a cleanup request.
+    if (['tabs.open', 'tabs.visit', 'tabs.keep', 'tabs.close', 'tabs.release', 'tabs.finishTask', 'tabs.groupUpdate', 'tabs.attachUser'].includes(method)
+        && !this.extInfo.capabilities?.scopedTabs) {
+      throw new Error('Reload t3Browse in chrome://extensions before managing tabs. The installed worker lacks scoped cleanup.');
     }
     if (method === 'debugger.attach') throw new Error('Direct debugger attachment is disabled.');
     if (method === 'debugger.authorize' || method === 'debugger.send') {
@@ -975,6 +980,11 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
   }
 
+  private assertClientAccess(id: number, clientId: string): void {
+    const tracked = this.tabTouchTimes.get(id);
+    if (tracked && tracked.clientId !== clientId) throw Error(`Tab #${id} belongs to another task session`);
+  }
+
   private resolveTabForClient(explicitTabId: number | undefined, client: ClientSession): number {
     const id = explicitTabId ?? client.currentTabId;
     if (id === undefined) {
@@ -982,6 +992,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         'No tab selected. Call `tabs({ action: "open", url, task: "..." })` to open a grouped agent tab, or `tabs({ action: "use", url: "..." })` / `tabs({ action: "use", active: true })` to hop into an existing tab.',
       );
     }
+    this.assertClientAccess(id, client.clientId);
     client.currentTabId = id;
     return id;
   }
@@ -1027,6 +1038,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     signal?.addEventListener('abort', cancel, { once: true });
     const hold = (id: number) => {
       if (scope.ended) throw new Error('This run has ended.');
+      this.assertClientAccess(id, client.clientId);
       if (!held.has(id)) held.set(id, this.beginOperation(id));
     };
     try {
@@ -1094,6 +1106,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         `Safety: ${extStatus.paused ? 'PAUSED (resume in Chrome toolbar popup or `t3browse resume`)' : 'active'} | protected domains: ${extStatus.protectedDomains?.length ?? 0}${extStatus.protectedDomains?.length ? ` (${extStatus.protectedDomains.slice(0, 5).join(', ')})` : ''}`,
         `Active tabs: ${extStatus.ownedTabIds.length} owned, ${extStatus.borrowedTabIds.length} borrowed, ${extStatus.attachedTabIds.length} debugger-attached`,
       ];
+      if (extStatus.connected && !this.extInfo.capabilities?.scopedTabs) lines.push('Reload t3Browse in chrome://extensions for scoped tab management.');
       if (extStatus.taskGroups.length > 0) {
         lines.push(
           'Task groups: ' +

@@ -168,6 +168,7 @@ export interface ExtToDaemonHello {
   version: string;
   userAgent?: string;
   capabilities?: {
+    scopedTabs?: boolean;
     debuggerConsent?: boolean;
     scriptingOps?: boolean;
     scriptingFrames?: boolean;
