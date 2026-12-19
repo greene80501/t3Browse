@@ -928,9 +928,24 @@ async function safelyRemoveOwnedTab(tabId: number): Promise<boolean> {
     await chrome.tabs.create({ windowId: tab.windowId, active: false }).catch(() => undefined);
   }
 
+  await ungroupBeforeClose([tab]);
   await chrome.tabs.remove(tabId).catch(() => undefined);
   await updateBadge();
   return true;
+}
+
+/**
+ * Chrome saves every tab group (Saved Tab Groups in the bookmarks bar). Closing a group's
+ * tabs only *closes* the saved group, so finished agent groups pile up there forever.
+ * Ungrouping the tabs first makes Chrome *delete* the group instead, so it disappears from
+ * both the tab strip and the bookmarks bar. Only ever called on agent-owned tabs.
+ */
+async function ungroupBeforeClose(tabs: chrome.tabs.Tab[]): Promise<void> {
+  const grouped = tabs
+    .filter((t) => t.id !== undefined && t.groupId !== undefined && t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE)
+    .map((t) => t.id as number);
+  if (grouped.length === 0) return;
+  await chrome.tabs.ungroup(grouped as [number, ...number[]]).catch(() => undefined);
 }
 
 async function closeTabs(params: Record<string, unknown>): Promise<{ closed: number[]; detached: number[] }> {
@@ -1021,6 +1036,12 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
       borrowedToDetach.push(id);
     }
   }
+
+  // Ungroup the whole task group in one step first, so Chrome deletes it (tab strip AND the
+  // Saved Tab Groups bookmarks bar) instead of keeping it as a closed saved group.
+  const liveOwned = (await Promise.all(ownedToClose.map((id) => chrome.tabs.get(id).catch(() => undefined))))
+    .filter((t): t is chrome.tabs.Tab => Boolean(t));
+  await ungroupBeforeClose(liveOwned);
 
   const closedOwned: number[] = [];
   for (const tabId of ownedToClose) {
