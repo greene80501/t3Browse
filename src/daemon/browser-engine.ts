@@ -1863,11 +1863,6 @@ export class BrowserEngine {
       }
 
       if (mode === 'console') {
-        if (!rt.consoleEnabled) {
-          await this.cdp(tabId, 'Log.enable').catch(() => undefined);
-          await this.cdp(tabId, 'Runtime.enable').catch(() => undefined);
-          rt.consoleEnabled = true;
-        }
         const level = input.level ?? 'all';
         const filter = input.filter?.toLowerCase();
         const limit = input.limit ?? 50;
@@ -1877,17 +1872,13 @@ export class BrowserEngine {
         const sliced = items.slice(-limit);
         if (input.clear) rt.consoleEntries = [];
         if (sliced.length === 0) {
-          return { text: '(no console messages captured; console capture is now active)', tabId, data: [] };
+          return { text: rt.consoleEnabled ? 'No console messages captured.' : 'No console messages. Use capture_start to record them.', tabId, data: [] };
         }
         const lines = sliced.map((e) => `[${e.level}] ${e.text}${e.url ? ` (${e.url}:${e.line ?? 0})` : ''}`);
         return { text: lines.join('\n'), tabId, data: sliced };
       }
 
       if (mode === 'network') {
-        if (!rt.networkEnabled) {
-          await this.cdp(tabId, 'Network.enable').catch(() => undefined);
-          rt.networkEnabled = true;
-        }
         const filter = input.filter?.toLowerCase();
         const limit = input.limit ?? 40;
         let items = rt.networkOrder
@@ -1909,7 +1900,7 @@ export class BrowserEngine {
           rt.networkOrder = [];
         }
         if (sliced.length === 0) {
-          return { text: '(no network requests captured; network capture is now active)', tabId, data: [] };
+          return { text: rt.networkEnabled ? 'No network requests captured.' : 'No network requests. Use capture_start to record them.', tabId, data: [] };
         }
         const expandSingle = Boolean(filter && sliced.length === 1);
         const lines: string[] = [];
@@ -1921,7 +1912,7 @@ export class BrowserEngine {
             e.resourceType === 'XHR' ||
             /json|xml|urlencoded/i.test(e.mimeType ?? '');
           if (
-            input.includeBodies &&
+            rt.networkEnabled && input.includeBodies &&
             e.status !== undefined &&
             !e.failed &&
             isApiPayload &&
@@ -3790,13 +3781,13 @@ export class BrowserEngine {
       if (input.action === 'capture_start') {
         const enabled: string[] = [];
         if (input.console !== false) {
-          await this.cdp(tabId, 'Log.enable').catch(() => undefined);
-          await this.cdp(tabId, 'Runtime.enable').catch(() => undefined);
+          await this.cdp(tabId, 'Log.enable');
+          await this.cdp(tabId, 'Runtime.enable');
           rt.consoleEnabled = true;
           enabled.push('console');
         }
         if (input.network !== false) {
-          await this.cdp(tabId, 'Network.enable').catch(() => undefined);
+          await this.cdp(tabId, 'Network.enable');
           rt.networkEnabled = true;
           enabled.push('network');
         }
