@@ -898,9 +898,27 @@ async function visitReadingTab(params: Record<string, unknown>): Promise<ChromeT
   const frames = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     func: () => Array.from(document.querySelectorAll('input, textarea, select, [contenteditable]')).some(el => {
-      if (el instanceof HTMLInputElement) return el.value !== el.defaultValue || el.checked !== el.defaultChecked;
+      if (el instanceof HTMLInputElement) {
+        if (el.type === 'checkbox' || el.type === 'radio') return el.checked !== el.defaultChecked;
+        if (el.type === 'file') return Boolean(el.files?.length);
+        // Range and color inputs have browser defaults even without a value attribute.
+        if (el.type === 'range' || el.type === 'color') {
+          const baseline = el.cloneNode(false) as HTMLInputElement;
+          baseline.value = el.defaultValue;
+          return el.value !== baseline.value;
+        }
+        return el.value !== el.defaultValue;
+      }
       if (el instanceof HTMLTextAreaElement) return el.value !== el.defaultValue;
-      if (el instanceof HTMLSelectElement) return Array.from(el.options).some(o => o.selected !== o.defaultSelected);
+      if (el instanceof HTMLSelectElement) {
+        const options = Array.from(el.options);
+        if (el.multiple) return options.some(o => o.selected !== o.defaultSelected);
+        // A single select defaults to its last marked option or its first enabled option.
+        let index = -1;
+        for (const option of options) if (option.defaultSelected) index = option.index;
+        if (index < 0 && el.size <= 1) index = options.findIndex(o => !o.matches(':disabled'));
+        return el.selectedIndex !== index;
+      }
       return el instanceof HTMLElement && el.isContentEditable && !!el.textContent;
     }),
   });

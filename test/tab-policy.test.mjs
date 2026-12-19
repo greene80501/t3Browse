@@ -11,7 +11,7 @@ function fixture() {
   const code = buildSync({
     stdin: { contents: source + `
       stateLoaded = true;
-      module.exports = { state, listTabs, preserveOnTakeover, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
+      module.exports = { state, visitReadingTab, listTabs, preserveOnTakeover, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
     `, loader: 'ts', resolveDir: 'src/extension' },
     write: false, bundle: true, platform: 'node', format: 'cjs',
   }).outputFiles[0].text;
@@ -199,4 +199,28 @@ test('visiting a task avoids enumerating unrelated Chrome tabs and groups', asyn
   assert.deepEqual(rows.map(row => row.tabId), [1]);
   assert.deepEqual(fetched, [1]);
   assert.ok(f.state.ownedTabs[2]);
+});
+
+test('changed form fields keep the reading tab while untouched defaults allow reuse', async () => {
+  const f = fixture();
+  f.state.ownedTabs[1].reading = true;
+  const args = { tabId: 1, task: 'Search', clientId: 'one', url: 'https://example.org/' };
+  class Input {}
+  class Select {}
+  const check = Object.assign(new Input(), { type: 'checkbox', value: 'on', defaultValue: '', checked: false, defaultChecked: false });
+  const select = Object.assign(new Select(), { selectedIndex: 0, size: 0, options: [{ index: 0, matches: () => false }] });
+  f.chrome.scripting = { executeScript: async ({ func }) => {
+    const checkFields = new Function('HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'document', 'return (' + func + ')()');
+    const changed = checkFields(Input, Select, class {}, { querySelectorAll: () => [check, select] });
+    if (!changed) throw Error('clean form reached navigation');
+    return [{ result: changed }];
+  } };
+  await assert.rejects(f.visitReadingTab(args), /clean form/);
+  check.checked = true;
+  await assert.rejects(f.visitReadingTab(args), /Kept #1/);
+  assert.equal(f.state.ownedTabs[1].keepOpen, true);
+  check.checked = false;
+  select.selectedIndex = 1;
+  f.state.ownedTabs[1].keepOpen = false;
+  await assert.rejects(f.visitReadingTab(args), /Kept #1/);
 });
