@@ -55,6 +55,18 @@ test('idle cleanup retries transport errors and partial failures without repeati
   assert.equal(daemon.tabTouchTimes.get(4).keepOpen, true);
 });
 
+test('adopted tabs keep the explicit or inherited retention flag during idle cleanup', async () => {
+  const { daemon, requests } = fixture([tab(1, 'a', 'owned', true)]);
+  await daemon.reconcileTabs();
+  daemon.handleExtensionEvent('tab.adopted', { tabId: 2, sourceTabId: 1 });
+  daemon.handleExtensionEvent('tab.adopted', { tabId: 3, sourceTabId: 1, clientId: 'a', keepOpen: false });
+  daemon.handleExtensionEvent('tab.adopted', { tabId: 4, sourceTabId: 999, clientId: 'a', keepOpen: true });
+  for (const meta of daemon.tabTouchTimes.values()) meta.lastUsedAt = 0;
+  await daemon.runSweep();
+  assert.deepEqual(requests.map(r => r.tabIds), [[3]]);
+  assert.deepEqual([...daemon.clients.get('a').ownedTabIds], [1, 2, 4]);
+});
+
 test('an offline disconnect survives reconnect even when idle expiry is disabled', async () => {
   const { daemon, requests } = fixture([tab(1, 'a'), tab(2, 'a', 'owned', true)], {
     ownedIdleTtlMs: 0, clientExitGraceMs: 0,

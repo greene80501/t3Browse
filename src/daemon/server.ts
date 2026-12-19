@@ -380,15 +380,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
     if (event === 'tab.adopted' && tabId !== undefined) {
       const sourceTabId = typeof payload.sourceTabId === 'number' ? payload.sourceTabId : undefined;
-
-      if (sourceTabId !== undefined) {
-        for (const c of this.clients.values()) {
-          if (c.ownedTabIds.has(sourceTabId)) {
-            c.ownedTabIds.add(tabId);
-            this.touchTab(tabId, 'owned', false, c.clientId);
-          }
-        }
-      }
+      const parent = sourceTabId === undefined ? undefined : this.tabTouchTimes.get(sourceTabId);
+      const clientId = typeof payload.clientId === 'string' ? payload.clientId : parent?.clientId;
+      if (!clientId) return;
+      const keep = typeof payload.keepOpen === 'boolean' ? payload.keepOpen : parent?.keepOpen;
+      this.touchTab(tabId, 'owned', keep, clientId);
+      this.clients.get(clientId)?.ownedTabIds.add(tabId);
     }
   }
 
