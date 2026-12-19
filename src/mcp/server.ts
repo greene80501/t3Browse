@@ -106,6 +106,7 @@ export async function startMcpServer(
           tabId: z.number().int().optional(),
           active: z.boolean().optional(),
           task: z.string().optional(),
+          grouping: z.enum(['auto', 'always', 'never']).optional(),
           keepOpen: z.boolean().optional(),
           keepTabIds: z.array(z.number().int().positive()).optional(),
           query: z.string().optional(),

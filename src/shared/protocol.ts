@@ -215,6 +215,7 @@ export interface TabsToolInput {
   newTitle?: string;
   color?: ChromeGroupColor;
   focus?: boolean;
+  grouping?: 'auto' | 'always' | 'never';
   collapsed?: boolean;
   keepOpen?: boolean;
   keepTabIds?: number[];

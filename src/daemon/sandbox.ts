@@ -14,6 +14,7 @@ export interface SandboxTabsApi {
     task?: string;
     color?: TabsToolInput['color'];
     focus?: boolean;
+    grouping?: TabsToolInput['grouping'];
     collapsed?: boolean;
     keepOpen?: boolean;
     view?: TabsToolInput['view'];

@@ -33,6 +33,8 @@ function owner(params: Record<string, unknown>): string {
 
 interface OwnedTabRecord {
   reading?: boolean;
+  grouping?: 'auto' | 'always' | 'never';
+  keepGroup?: boolean;
   clientId: string;
   task: string;
   keepOpen: boolean;
@@ -115,7 +117,7 @@ function withGroupLock<T>(task: string, fn: () => Promise<T>): Promise<T> {
   const prev = groupLocks.get(task) ?? Promise.resolve();
   const next = prev.catch(() => undefined).then(fn);
   groupLocks.set(task, next);
-  next.finally(() => {
+  void next.catch(() => undefined).finally(() => {
     if (groupLocks.get(task) === next) groupLocks.delete(task);
   });
   return next;
@@ -685,40 +687,31 @@ async function placeOwnedTabInTaskGroup(
   clientId: string,
   color?: ChromeGroupColor,
   collapsed?: boolean,
-): Promise<{ groupId: number; color: ChromeGroupColor }> {
+): Promise<void> {
   const key = taskKey(clientId, task);
-  // Lock-free fast path when this task's Chrome tab group already exists in the target window
-  const fastTracked = state.taskGroups[key];
-  if (fastTracked && fastTracked.windowId === windowId) {
-    try {
-      await chrome.tabs.group({ tabIds: [tabId], groupId: fastTracked.groupId });
-      return { groupId: fastTracked.groupId, color: fastTracked.color };
-    } catch {
-      // Group may have been removed or moved — fall through to synchronized path
-    }
-  }
-
-  return withGroupLock(key, async () => {
+  await withGroupLock(key, async () => {
+    const current = state.ownedTabs[tabId];
+    if (!current || current.grouping === 'never') return;
+    const winTabs = await chrome.tabs.query({ windowId });
+    const peers = winTabs.filter(t => {
+      const rec = state.ownedTabs[t.id!];
+      return rec && rec.task === task && rec.clientId === clientId && rec.grouping !== 'never' &&
+        (!rec.keepOpen || rec.keepGroup || t.id === tabId) && !t.pinned;
+    });
+    if (peers.length < 2 && current.grouping !== 'always' && !current.keepGroup) return;
     const chosenColor = color ?? state.taskGroups[key]?.color ?? pickTaskColor(task);
 
-    // 1. Check tracked groupId for this task
     const tracked = state.taskGroups[key];
-    if (tracked) {
-      const existing = await chrome.tabGroups.get(tracked.groupId).catch(() => undefined);
-      if (existing && existing.windowId === windowId) {
-        await chrome.tabs.group({ tabIds: [tabId], groupId: existing.id });
-        if (existing.title !== task) {
-          await chrome.tabGroups.update(existing.id, { title: task }).catch(() => undefined);
-        }
-        return { groupId: existing.id, color: (existing.color as ChromeGroupColor) ?? chosenColor };
-      }
+    const existing = tracked && await chrome.tabGroups.get(tracked.groupId).catch(() => undefined);
+    const free = peers.filter(t => t.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE).map(t => t.id!);
+    if (!free.length) return;
+    const tabIds = free as [number, ...number[]];
+    if (existing && existing.windowId === windowId && peers.some(t => t.groupId === existing.id)) {
+      await chrome.tabs.group({ tabIds, groupId: existing.id });
+      return;
     }
-
-    // A matching title is not proof of ownership.
-    const groupId = await chrome.tabs.group({
-      tabIds: [tabId],
-      createProperties: { windowId },
-    });
+    if (free.length < 2 && current.grouping !== 'always' && !current.keepGroup) return;
+    const groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
     await chrome.tabGroups.update(groupId, {
       title: task,
       color: chosenColor,
@@ -727,7 +720,7 @@ async function placeOwnedTabInTaskGroup(
 
     state.taskGroups[key] = { groupId, color: chosenColor, windowId };
     await saveState();
-    return { groupId, color: chosenColor };
+
   });
 }
 
@@ -880,6 +873,8 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
     task,
     clientId,
     reading: params.reading === true,
+    grouping: params.grouping === 'never' ? 'never'
+      : params.grouping === 'always' || color || collapsed ? 'always' : 'auto',
     keepOpen,
     createdAt: now,
     lastUsedAt: now,
@@ -1083,7 +1078,11 @@ async function keepTabs(params: Record<string, unknown>): Promise<{ kept: number
       throw Error(`Cannot keep #${id} outside this task. No tabs were closed.`);
     }
   }
-  for (const id of ids) state.ownedTabs[id]!.keepOpen = true;
+  for (const id of ids) {
+    const rec = state.ownedTabs[id]!;
+    rec.keepOpen = true;
+    if (!Array.isArray(params.tabIds)) rec.keepGroup = true;
+  }
   // Never confirm retention or start cleanup if the decision was not persisted.
   await chrome.storage.session.set({ [STORAGE_KEY]: state });
   return { kept: ids };
@@ -1130,6 +1129,16 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
     ({ closed: closedOwned, missing, failed, kept })[outcome].push(tabId);
   }
 
+  // Remove a lone kept result only from the task's own temporary group.
+  if (kept.length === 1 && !failed.length) {
+    const id = kept[0]!;
+    const rec = state.ownedTabs[id];
+    const tracked = rec && state.taskGroups[taskKey(rec.clientId, rec.task)];
+    if (tracked && !rec?.keepGroup) {
+      const members = await chrome.tabs.query({ groupId: tracked.groupId });
+      if (members.length === 1 && members[0]?.id === id) await ungroupBeforeClose(members);
+    }
+  }
   const detachedBorrowed: number[] = [];
   for (const tabId of borrowedToDetach) {
     await detachDebugger(tabId);
@@ -1791,6 +1800,8 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
       clientId: parent.clientId,
       task: parent.task,
       keepOpen: parent.keepOpen,
+      grouping: parent.grouping,
+      keepGroup: parent.keepGroup,
       createdAt: now,
       lastUsedAt: now,
     };

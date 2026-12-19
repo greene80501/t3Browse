@@ -706,6 +706,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
             }))
           : await this.call<ChromeTabInfo>('tabs.open', {
           reading,
+          grouping: input.grouping,
           clientId: client.clientId,
           url,
           task,

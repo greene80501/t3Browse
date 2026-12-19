@@ -587,6 +587,7 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       color: strFlag(flags.color),
       focus: boolFlag(flags.focus),
       collapsed: boolFlag(flags.collapsed),
+      grouping: strFlag(flags.grouping),
       keepOpen: boolFlag(flags['keep-open']) ?? boolFlag(flags.keepOpen),
       keepTabIds: strFlag(flags['keep-tabs'])?.split(',').map(Number),
       openIfMissing: boolFlag(flags['open-if-missing']) ?? boolFlag(flags.openIfMissing),

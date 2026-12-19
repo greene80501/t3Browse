@@ -11,7 +11,7 @@ function fixture() {
   const code = buildSync({
     stdin: { contents: source + `
       stateLoaded = true;
-      module.exports = { state, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
+      module.exports = { state, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
     `, loader: 'ts', resolveDir: 'src/extension' },
     write: false, bundle: true, platform: 'node', format: 'cjs',
   }).outputFiles[0].text;
@@ -132,4 +132,31 @@ test('explicit task close overrides keep for this session only', async () => {
   assert.deepEqual((await f.finishTask(args)).kept, [1]);
   assert.deepEqual((await f.finishTask({ ...args, includeKeepOpen: true })).closedOwned, [1]);
   assert.ok(f.tabs.has(2));
+});
+
+test('auto grouping waits for two simultaneous tabs and ignores a same-name user group', async () => {
+  const f = fixture();
+  f.tabs.get(1).groupId = -1;
+  f.chrome.tabGroups.query = async () => [{ id: 33, title: 'Search' }];
+  const grouped = [];
+  f.chrome.tabs.group = async args => { grouped.push(args); return 88; };
+  f.chrome.tabGroups.update = async () => {};
+  await f.placeOwnedTabInTaskGroup(1, 1, 'Search', 'one');
+  assert.equal(grouped.length, 0);
+  f.tabs.set(3, { id: 3, windowId: 1, groupId: -1 });
+  f.state.ownedTabs[3] = { ...f.state.ownedTabs[1] };
+  await f.placeOwnedTabInTaskGroup(3, 1, 'Search', 'one');
+  assert.deepEqual(grouped, [{ tabIds: [1, 3], createProperties: { windowId: 1 } }]);
+});
+
+test('explicit group retention preserves the last group, individual retention ungroups', async () => {
+  for (const wholeGroup of [true, false]) {
+    const f = fixture();
+    const args = { clientId: 'one', task: 'Search' };
+    f.state.taskGroups[JSON.stringify(['one', 'Search'])] = { groupId: 33 };
+    f.chrome.tabs.query = async filter => filter.groupId ? [f.tabs.get(1)] : [...f.tabs.values()];
+    await f.keepTabs(wholeGroup ? args : { ...args, tabIds: [1] });
+    await f.finishTask(args);
+    assert.equal(f.tabs.get(1).groupId, wholeGroup ? 33 : -1);
+  }
 });
