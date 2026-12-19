@@ -137,3 +137,19 @@ test('ten sequential visits use one tab and skip other sessions, kept, pinned, a
   }
   assert.equal(tabs.length, 5);
 });
+
+test('a run can reuse its own reading tab without releasing its idle guard', async () => {
+  const tabs = [];
+  const { daemon } = fixture(tabs);
+  daemon.call = async (method, args) => {
+    if (method === 'tabs.list') return tabs;
+    if (method === 'tabs.open') tabs.push({ ...tab(tabs.length + 1, 'a'), reading: args.reading });
+    else assert.equal(method, 'tabs.visit');
+    return { ...tabs.at(-1), status: 'complete', url: args.url };
+  };
+  await daemon.handleRun({ clientId: 'a', code: `
+    for (let i = 0; i < 10; i++) await tabs.visit({ task: 'Research', url: 'https://example.org/' + i });
+  ` });
+  assert.equal(tabs.length, 1);
+  assert.equal(daemon.activeOperations.size, 0);
+});

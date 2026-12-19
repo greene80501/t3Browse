@@ -665,7 +665,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
   private readonly visits = new Map<string, Promise<ToolResult>>();
 
-  public async handleTabs(input: TabsToolInput): Promise<ToolResult> {
+  public async handleTabs(input: TabsToolInput, heldByRun?: ReadonlyMap<number, () => void>): Promise<ToolResult> {
     if (input.action !== 'visit') return this.performTabs(input);
     if (!input.url || !/^https?:\/\//i.test(normalizeNavigateUrl(input.url))) throw Error('visit requires an HTTP or HTTPS URL');
     if (input.focus || input.tabId !== undefined) throw Error('visit selects a background reading tab. Use open for a new tab.');
@@ -673,7 +673,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     const previous = this.visits.get(key);
     const visit = (async () => {
       if (previous) await previous.catch(() => undefined);
-      return this.performTabs(input);
+      return this.performTabs(input, heldByRun);
     })();
     this.visits.set(key, visit);
     try {
@@ -683,7 +683,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
   }
 
-  private async performTabs(input: TabsToolInput): Promise<ToolResult> {
+  private async performTabs(input: TabsToolInput, heldByRun?: ReadonlyMap<number, () => void>): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
 
     const closeTask = input.action === 'close' && input.task !== undefined && input.tabId === undefined;
@@ -708,7 +708,9 @@ export class T3BrowseDaemon implements ExtensionBridge {
         const reading = input.action === 'visit';
         const candidate = reading ? (await this.call<ChromeTabInfo[]>('tabs.list')).find(t =>
           t.reading && !t.keepOpen && !t.active && !t.pinned && t.ownership === 'owned' &&
-          t.task === task && t.clientId === client.clientId && !this.activeOperations.has(t.tabId)
+          t.task === task && t.clientId === client.clientId &&
+          (this.activeOperations.get(t.tabId) ?? 0) === (heldByRun?.has(t.tabId) ? 1 : 0) &&
+          !this.engine.hasPersistentCdpHold(t.tabId)
         ) : undefined;
         const info = candidate
           ? await this.withTabOperation(candidate.tabId, () => this.call<ChromeTabInfo>('tabs.visit', {
@@ -988,7 +990,10 @@ export class T3BrowseDaemon implements ExtensionBridge {
           tabId: input.tabId,
           clientId: client.clientId,
           engine: this.engine,
-          handleTabs: (t) => this.handleTabs(t),
+          handleTabs: (t) => {
+            if (finished) throw Error('This run has ended.');
+            return this.handleTabs(t, held);
+          },
           getCurrentTabId: () => client.currentTabId,
           holdTab: hold,
           setCurrentTabId: (id) => {
