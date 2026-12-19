@@ -11,7 +11,7 @@ function fixture() {
   const code = buildSync({
     stdin: { contents: source + `
       stateLoaded = true;
-      module.exports = { state, visitReadingTab, listTabs, preserveOnTakeover, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
+      module.exports = { state, runNavigationAndWait, visitReadingTab, listTabs, preserveOnTakeover, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
     `, loader: 'ts', resolveDir: 'src/extension' },
     write: false, bundle: true, platform: 'node', format: 'cjs',
   }).outputFiles[0].text;
@@ -223,4 +223,26 @@ test('changed form fields keep the reading tab while untouched defaults allow re
   select.selectedIndex = 1;
   f.state.ownedTabs[1].keepOpen = false;
   await assert.rejects(f.visitReadingTab(args), /Kept #1/);
+});
+
+test('reading navigation waits for the correct top-level document and releases all listeners', async () => {
+  const f = fixture();
+  const event = () => {
+    const callbacks = new Set();
+    return { callbacks, addListener: fn => callbacks.add(fn), removeListener: fn => callbacks.delete(fn),
+      fire: (...args) => callbacks.forEach(fn => fn(...args)) };
+  };
+  const dom = event();
+  f.chrome.webNavigation = { onDOMContentLoaded: dom };
+  f.chrome.tabs.onUpdated = event();
+  f.chrome.tabs.onRemoved = event();
+  const wait = f.runNavigationAndWait(1, async () => {}, 1000, true);
+  dom.fire({ tabId: 1, frameId: 2 });
+  dom.fire({ tabId: 2, frameId: 0 });
+  assert.equal(dom.callbacks.size, 1);
+  dom.fire({ tabId: 1, frameId: 0 });
+  assert.equal(dom.callbacks.size, 0);
+  await wait;
+  await assert.rejects(f.runNavigationAndWait(1, async () => { throw Error('navigation failed'); }, 1000, true), /navigation failed/);
+  for (const e of [dom, f.chrome.tabs.onUpdated, f.chrome.tabs.onRemoved]) assert.equal(e.callbacks.size, 0);
 });

@@ -848,7 +848,16 @@ async function updateTaskGroup(params: Record<string, unknown>): Promise<Record<
   };
 }
 
-async function waitForTabComplete(tabId: number, url: string, timeoutMs = 10_000): Promise<void> {
+// A reading visit needs the top-level DOM, not the last image, ad or iframe.
+function watchReadingDocument(tabId: number, ready: () => void): () => void {
+  const listener = (event: { tabId: number; frameId: number }) => {
+    if (event.tabId === tabId && event.frameId === 0) ready();
+  };
+  chrome.webNavigation.onDOMContentLoaded.addListener(listener);
+  return () => chrome.webNavigation.onDOMContentLoaded.removeListener(listener);
+}
+
+async function waitForTabComplete(tabId: number, url: string, timeoutMs = 10_000, reading = false): Promise<void> {
   if (!url || url === 'about:blank') return;
   const current = await chrome.tabs.get(tabId).catch(() => undefined);
   if (current && current.status === 'complete' && current.url && current.url !== 'about:blank') {
@@ -860,6 +869,7 @@ async function waitForTabComplete(tabId: number, url: string, timeoutMs = 10_000
       if (done) return;
       done = true;
       clearTimeout(timer);
+      stopWatching?.();
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       resolve();
@@ -873,6 +883,7 @@ async function waitForTabComplete(tabId: number, url: string, timeoutMs = 10_000
     const onRemoved = (removedId: number) => {
       if (removedId === tabId) finish();
     };
+    const stopWatching = reading ? watchReadingDocument(tabId, finish) : undefined;
     const timer = setTimeout(finish, timeoutMs);
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
@@ -897,6 +908,7 @@ async function visitReadingTab(params: Record<string, unknown>): Promise<ChromeT
   const tab = await chrome.tabs.get(tabId);
   const frames = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
+    injectImmediately: true,
     func: () => Array.from(document.querySelectorAll('input, textarea, select, [contenteditable]')).some(el => {
       if (el instanceof HTMLInputElement) {
         if (el.type === 'checkbox' || el.type === 'radio') return el.checked !== el.defaultChecked;
@@ -928,7 +940,7 @@ async function visitReadingTab(params: Record<string, unknown>): Promise<ChromeT
   }
   if (state.ownedTabs[tabId] !== rec || rec.keepOpen) throw Error('The reading tab changed during navigation');
   rec.lastUsedAt = Date.now();
-  await runNavigationAndWait(tabId, async () => { await chrome.tabs.update(tabId, { url }); }, 15_000);
+  await runNavigationAndWait(tabId, async () => { await chrome.tabs.update(tabId, { url }); }, 15_000, true);
   return toTabInfo(await chrome.tabs.get(tabId), await getGroupMap());
 }
 
@@ -978,7 +990,7 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
     saveState(),
     placeOwnedTabInTaskGroup(tabId, actualWindowId, task, clientId, color, collapsed),
     params.waitForLoad !== false && !isRestrictedChromeUrl(url)
-      ? waitForTabComplete(tabId, url, 10_000)
+      ? waitForTabComplete(tabId, url, 10_000, params.reading === true)
       : Promise.resolve(),
   ]);
 
@@ -1390,6 +1402,7 @@ async function runScriptingOp(
   const invoke = async (): Promise<{ loaded: boolean; value?: unknown; error?: string }> => {
     const res = await chrome.scripting.executeScript({
       target,
+      injectImmediately: Boolean(state.ownedTabs[tabId]?.reading),
       world: 'ISOLATED',
       func: (opName: string, opArgs: Record<string, unknown>) => {
         const fn = (globalThis as unknown as { __t3bRunOp?: (o: string, a?: Record<string, unknown>) => unknown }).__t3bRunOp;
@@ -1412,6 +1425,7 @@ async function runScriptingOp(
   if (!out.loaded) {
     await chrome.scripting.executeScript({
       target,
+      injectImmediately: Boolean(state.ownedTabs[tabId]?.reading),
       world: 'ISOLATED',
       files: ['content-ops.js'],
     });
@@ -1512,6 +1526,7 @@ async function runNavigationAndWait(
   tabId: number,
   trigger: () => Promise<void>,
   timeoutMs = 15_000,
+  reading = false,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     let done = false;
@@ -1521,6 +1536,7 @@ async function runNavigationAndWait(
       done = true;
       clearTimeout(timer);
       clearTimeout(hashFallback);
+      stopWatching?.();
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       resolve();
@@ -1537,6 +1553,7 @@ async function runNavigationAndWait(
     const onRemoved = (removedId: number) => {
       if (removedId === tabId) finish();
     };
+    const stopWatching = reading ? watchReadingDocument(tabId, finish) : undefined;
     const timer = setTimeout(finish, timeoutMs);
     // Same-document #hash changes never emit 'loading'; resolve promptly if no load starts
     const hashFallback = setTimeout(() => {
@@ -1551,6 +1568,7 @@ async function runNavigationAndWait(
       done = true;
       clearTimeout(timer);
       clearTimeout(hashFallback);
+      stopWatching?.();
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       reject(err);
