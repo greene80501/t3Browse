@@ -273,3 +273,13 @@ test('tabs opened kept share one group without moving finished or selected resul
       : { tabIds: [1, 3], createProperties: { windowId: 1 } }]);
   }
 });
+
+test('stale and mixed groups cannot be renamed or collapsed', async () => {
+  const f = fixture();
+  f.state.taskGroups[JSON.stringify(['one', 'Search'])] = { groupId: 33 };
+  f.chrome.tabGroups.update = async () => assert.fail('changed a user group');
+  for (const ids of [[], [2], [1, 2]]) {
+    f.chrome.tabs.query = async () => ids.map(id => f.tabs.get(id));
+    await assert.rejects(f.updateTaskGroup({ clientId: 'one', task: 'Search', newTitle: 'Other', collapsed: true }), /outside/);
+  }
+});

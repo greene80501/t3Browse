@@ -814,6 +814,13 @@ async function updateTaskGroup(params: Record<string, unknown>): Promise<Record<
     throw new Error(`No active tab group found for task "${task}"`);
   }
 
+  const members = await chrome.tabs.query({ groupId });
+  if (!members.length || members.some(tab => {
+    const rec = state.ownedTabs[tab.id!];
+    return !rec || rec.task !== task || rec.clientId !== clientId;
+  })) {
+    throw Error('Cannot change an empty group or a group with tabs outside this task.');
+  }
   const updateProps: chrome.tabGroups.UpdateProperties = {};
   const newTitle = typeof params.newTitle === 'string' && params.newTitle.trim() ? params.newTitle.trim() : undefined;
   if (newTitle) updateProps.title = newTitle;
