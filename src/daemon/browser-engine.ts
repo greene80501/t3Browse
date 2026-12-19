@@ -111,6 +111,8 @@ interface TabRuntime {
   lastSnapshotOptions?: SnapshotOptions;
   refsDirty: boolean;
   cdpAttached: boolean;
+  operation?: string;
+  permission?: { operation: string; id: string; expiresAt: number };
   lastCdpAt?: number;
   consoleEnabled: boolean;
   networkEnabled: boolean;
@@ -121,6 +123,7 @@ interface TabRuntime {
   oopifPending: Map<number, PendingOopifCall>;
   oopifMsgSeq: number;
   refFrames: Map<string, string>;
+  detachedFrames: Map<string, { frameId: string; url: string }>;
   refScriptFrames: Map<string, { frameId: number; url: string }>;
   consoleEntries: ConsoleEntry[];
   networkEntries: Map<string, NetworkEntry>;
@@ -506,6 +509,7 @@ export class BrowserEngine {
         oopifPending: new Map(),
         oopifMsgSeq: 0,
         refFrames: new Map(),
+        detachedFrames: new Map(),
         refScriptFrames: new Map(),
         consoleEntries: [],
         networkEntries: new Map(),
@@ -538,10 +542,15 @@ export class BrowserEngine {
     this.tabRuntimes.delete(tabId);
   }
 
+  public onBridgeDisconnected(): void {
+    for (const tabId of this.tabRuntimes.keys()) this.onTabDetached(tabId);
+  }
+
   public onTabDetached(tabId: number): void {
     const rt = this.tabRuntimes.get(tabId);
     if (rt) {
       rt.cdpAttached = false;
+      rt.permission = undefined;
       rt.lastCdpAt = undefined;
       rt.isolatedWorldId = undefined;
       rt.pageEnabled = false;
@@ -553,9 +562,14 @@ export class BrowserEngine {
       rt.pendingDialog = undefined;
       rt.preArmedDialog = undefined;
       rt.routes = [];
+      // A later approved action may target a frame from the previous snapshot.
+      // Preserve its identity, never its debugger session or execution context.
+      for (const [ref, sid] of rt.refFrames) {
+        const frame = rt.oopifSessions.get(sid);
+        if (frame) rt.detachedFrames.set(ref, { frameId: frame.frameId, url: frame.url });
+      }
       rt.oopifSessions.clear();
       rt.refFrames.clear();
-      rt.refScriptFrames.clear();
       this.rejectOopifPending(rt, 'Tab debugger detached');
     }
   }
@@ -570,6 +584,10 @@ export class BrowserEngine {
     const idle: number[] = [];
     for (const [tabId, rt] of this.tabRuntimes.entries()) {
       if (!rt.cdpAttached || rt.lastCdpAt === undefined) continue;
+      if (rt.permission && now >= rt.permission.expiresAt) {
+        idle.push(tabId);
+        continue;
+      }
       if (this.hasPersistentCdpHold(tabId)) continue;
       if (this.tabLocks.has(tabId)) continue;
       if (now - rt.lastCdpAt > idleMs) {
@@ -621,6 +639,7 @@ export class BrowserEngine {
       if (!frame?.parentId) {
         rt.isolatedWorldId = undefined;
         rt.refFrames.clear();
+        rt.detachedFrames.clear();
         rt.refScriptFrames.clear();
       }
       return;
@@ -881,7 +900,7 @@ export class BrowserEngine {
     }
   }
 
-  public async withTabLock<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
+  public async withTabLock<T>(tabId: number, fn: () => Promise<T>, operation = 'page'): Promise<T> {
     const prev = this.tabLocks.get(tabId) ?? Promise.resolve();
     let release!: () => void;
     const next = new Promise<void>((r) => {
@@ -891,9 +910,22 @@ export class BrowserEngine {
     this.tabLocks.set(tabId, chained);
 
     await prev;
+    const rt = this.getRuntime(tabId);
+    rt.operation = operation;
+    let completed = false;
     try {
-      return await fn();
+      const result = await fn();
+      completed = true;
+      return result;
     } finally {
+      rt.operation = undefined;
+      // A command can fail after Chrome has attached. Release before unlocking the tab.
+      if (rt.permission && (!completed || !this.hasPersistentCdpHold(tabId))) {
+        if (this.bridge.isConnected()) {
+          await this.bridge.call('debugger.detach', { tabId, permission: rt.permission.id }, 2000).catch(() => undefined);
+        }
+        this.onTabDetached(tabId);
+      }
       release();
       if (this.tabLocks.get(tabId) === chained) {
         this.tabLocks.delete(tabId);
@@ -908,8 +940,24 @@ export class BrowserEngine {
     timeoutMs?: number,
   ): Promise<T> {
     const rt = this.getRuntime(tabId);
+    // Fetch event handlers can run while a different tool is using this tab.
+    const operation = method.startsWith('Fetch.') ? 'route' : rt.operation ?? rt.permission?.operation;
+    if (!operation) throw new Error('Debugger blocked outside a scoped operation.');
+    if (rt.permission && rt.permission.operation !== operation && !(rt.pendingDialog && operation === 'act dialog')) {
+      throw new Error(`Stop ${rt.permission.operation} on tab #${tabId} before starting ${operation}.`);
+    }
+    if (!rt.permission) {
+      const grant = await this.bridge.call<{ id: string; expiresAt: number }>('debugger.authorize', { tabId, operation });
+      if (!grant?.id || !(grant.expiresAt > Date.now())) throw new Error('Debugger permission denied or expired.');
+      rt.permission = { operation, id: grant.id, expiresAt: grant.expiresAt };
+    }
+    if (rt.permission.expiresAt <= Date.now()) throw new Error('Debugger permission expired.');
     rt.lastCdpAt = Date.now();
-    const res = await this.bridge.call<T>('debugger.send', { tabId, method, params }, timeoutMs);
+    const permission = rt.permission;
+    const res = await this.bridge.call<T>('debugger.send', {
+      tabId, method, params, operation: permission.operation, permission: permission.id,
+    }, timeoutMs);
+    if (rt.permission !== permission) throw new Error('Chrome detached during the operation. Check the result before retrying.');
     rt.cdpAttached = true;
     rt.lastCdpAt = Date.now();
     return res;
@@ -1243,6 +1291,7 @@ export class BrowserEngine {
   ): Promise<SnapshotPayload> {
     const rt = this.getRuntime(tabId);
     rt.refFrames.clear();
+    rt.detachedFrames.clear();
     rt.refScriptFrames.clear();
     if (opts.selector || opts.section) {
       return mainSnap;
@@ -1536,7 +1585,7 @@ export class BrowserEngine {
             data: { pendingDialog: rt.pendingDialog },
           };
         }
-        if (!this.useQuietScripting(tabId) || rt.cdpAttached) {
+        if (!this.useQuietScripting(tabId)) {
           await this.ensurePageDomain(tabId).catch(() => undefined);
         }
         const prevOpts = mode === 'diff' ? rt.lastSnapshotOptions : undefined;
@@ -1594,7 +1643,7 @@ export class BrowserEngine {
             data: { pendingDialog: rt.pendingDialog },
           };
         }
-        if (!this.useQuietScripting(tabId) || rt.cdpAttached) {
+        if (!this.useQuietScripting(tabId)) {
           await this.ensurePageDomain(tabId).catch(() => undefined);
         }
         const needle = input.find ?? input.filter;
@@ -1942,7 +1991,7 @@ export class BrowserEngine {
       }
 
       throw new Error(`Unsupported view mode: ${String(mode)}`);
-    });
+    }, input.mode === 'network' ? 'capture' : 'view ' + (input.mode ?? 'snapshot'));
   }
 
   private async captureScreenshot(tabId: number, input: ViewToolInput): Promise<ToolResult> {
@@ -2139,6 +2188,17 @@ export class BrowserEngine {
           const step = steps[i]!;
           const nextStep = steps[i + 1];
 
+          if (step.ref && rt.detachedFrames.has(step.ref)) {
+            const previous = rt.detachedFrames.get(step.ref)!;
+            await this.ensureOopifAutoAttach(tabId);
+            if (!rt.oopifSessions.size) await sleep(50);
+            const frame = [...rt.oopifSessions.values()].find(
+              (session) => session.frameId === previous.frameId && session.url === previous.url,
+            );
+            if (!frame) throw new Error('Cross-origin iframe changed. Take a new snapshot.');
+            rt.detachedFrames.delete(step.ref);
+            rt.refFrames.set(step.ref, frame.sessionId);
+          }
           // Support Playwright-style `[dialog, ..., click]` pre-arming in addition to `[click, dialog]`
           if (step.action === 'dialog' && !rt.pendingDialog && i < steps.length - 1) {
             await this.ensurePageDomain(tabId);
@@ -2192,7 +2252,7 @@ export class BrowserEngine {
           rt.networkEnabled = false;
         }
       }
-    });
+    }, 'act ' + steps.map((step) => step.action).join(', '));
 
     const summaryHeader = stepOutputs.join('\n');
     const rtAfter = this.getRuntime(tabId);
@@ -2604,14 +2664,7 @@ export class BrowserEngine {
       }
 
       if (timedOutForDialog) {
-        // A synchronous alert()/confirm()/prompt() blocked the JS main thread during click!
-        rt.pendingDialog = {
-          type: 'dialog',
-          message: '(JavaScript modal dialog opened during click)',
-          ts: Date.now(),
-        };
-        const targetDesc = step.ref ?? step.selector ?? step.label ?? step.text ?? 'element';
-        return { ok: true, text: `${step.action} ${targetDesc}` };
+        throw new Error('Click timed out. Check the page for a dialog or completed action before retrying.');
       }
 
       if (res?.ok) {
@@ -2790,8 +2843,9 @@ export class BrowserEngine {
         }
         rt.isolatedWorldId = undefined;
         rt.refFrames.clear();
+        rt.detachedFrames.clear();
         rt.refScriptFrames.clear();
-        if (quiet && !rt.cdpAttached && step.waitUntil !== 'networkidle' && !expectDialog) {
+        if (quiet && step.waitUntil !== 'networkidle' && !expectDialog) {
           await this.bridge.call('tabs.navigate', {
             tabId,
             url,
@@ -2808,7 +2862,7 @@ export class BrowserEngine {
       }
 
       case 'back': {
-        if (quiet && !rt.cdpAttached && !expectDialog) {
+        if (quiet && !expectDialog) {
           rt.isolatedWorldId = undefined;
           rt.refFrames.clear();
           const bres = await this.bridge.call<{ unchanged?: boolean }>('tabs.goBack', { tabId });
@@ -2831,7 +2885,7 @@ export class BrowserEngine {
       }
 
       case 'forward': {
-        if (quiet && !rt.cdpAttached && !expectDialog) {
+        if (quiet && !expectDialog) {
           rt.isolatedWorldId = undefined;
           rt.refFrames.clear();
           const fres = await this.bridge.call<{ unchanged?: boolean }>('tabs.goForward', { tabId });
@@ -2856,8 +2910,9 @@ export class BrowserEngine {
       case 'reload': {
         rt.isolatedWorldId = undefined;
         rt.refFrames.clear();
+        rt.detachedFrames.clear();
         rt.refScriptFrames.clear();
-        if (quiet && !rt.cdpAttached && step.waitUntil !== 'networkidle' && !expectDialog) {
+        if (quiet && step.waitUntil !== 'networkidle' && !expectDialog) {
           await this.bridge.call('tabs.reload', { tabId, timeoutMs: step.timeoutMs ?? 15_000 });
           await this.waitForLoadState(tabId, step.waitUntil ?? 'domcontentloaded', step.timeoutMs ?? 15_000);
           return 'reload';
@@ -3771,7 +3826,8 @@ export class BrowserEngine {
       }
 
       if (input.action === 'reset_emulation') {
-        await this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+        if (!rt.emulated) return { text: 'No emulation was active.', tabId };
+        await this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride');
         await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [] }).catch(() => undefined);
         await this.cdp(tabId, 'Emulation.clearGeolocationOverride').catch(() => undefined);
         rt.emulated = false;
@@ -4015,7 +4071,10 @@ export class BrowserEngine {
       }
 
       throw new Error(`Unsupported manage action for tab: ${String(input.action)}`);
-    });
+    }, input.action === 'capture_start' || input.action === 'capture_stop' ? 'capture'
+      : ['resize', 'emulate', 'reset_emulation'].includes(input.action) ? 'emulate'
+      : input.action === 'storage' ? 'storage ' + (input.storageOp ?? 'read')
+      : input.action);
   }
 
   public formatTabList(tabs: ChromeTabInfo[], query?: string): string {

@@ -67,6 +67,7 @@ class MockChromeExtension {
           JSON.stringify({
             type: 'hello',
             token: overrideToken,
+            capabilities: { debuggerConsent: true },
             extensionId: PINNED_EXTENSION_ID,
             version: '0.1.0',
           }),
@@ -204,6 +205,9 @@ class MockChromeExtension {
           result = { closedOwned, detachedBorrowed };
           break;
         }
+        case 'debugger.authorize':
+          result = { id: 'mock-popup-consent', expiresAt: Date.now() + 60000 };
+          break;
         case 'debugger.detach': {
           const tab = this.tabs.get(Number(p.tabId));
           if (tab) tab.attached = false;
@@ -484,7 +488,9 @@ test('daemon enforces security (auth + origin), manages owned groups vs untouche
     assert.equal(resizeRes.status, 200);
     assert.match(resizeRes.json.text, /390x844/);
 
-    await post('/tool/manage', { action: 'capture_start', tabId: ownedTabId, clientId: 'agent-1' });
+    await post('/tool/manage', { action: 'reset_emulation', tabId: ownedTabId, clientId: 'agent-1' });
+    const startCapture = await post('/tool/manage', { action: 'capture_start', tabId: ownedTabId, clientId: 'agent-1' });
+    assert.equal(startCapture.status, 200);
     ext.emitEvent('cdp', {
       tabId: ownedTabId,
       method: 'Network.requestWillBeSent',
@@ -548,6 +554,8 @@ test('daemon enforces security (auth + origin), manages owned groups vs untouche
     assert.equal(exactIdRes.json.data[0].requestId, '42');
     assert.match(exactIdRes.json.text, /target-exact/);
     assert.doesNotMatch(exactIdRes.json.text, /other\/42\/details/);
+
+    await post('/tool/manage', { action: 'capture_stop', tabId: ownedTabId, clientId: 'agent-1' });
 
     // 8. Code-mode `run` script executes multi-step logic + progressive readers + semantic helpers in 1 call
     const runRes = await post('/tool/run', {
@@ -1171,7 +1179,7 @@ test('Hybrid Quiet Mode runs reading, active screenshots, navigation, and DOM ac
             token,
             extensionId: PINNED_EXTENSION_ID,
             version: '0.1.0',
-            capabilities: { scriptingOps: true },
+            capabilities: { debuggerConsent: true, scriptingOps: true },
           }),
         );
       });
@@ -1341,10 +1349,10 @@ test('Hybrid Quiet Mode runs reading, active screenshots, navigation, and DOM ac
     assert.equal(ext.tabs.get(tabId).attached, false, 'Debugger must remain unattached in Quiet Mode');
     assert.ok(scriptingOps.includes('snapshot') && scriptingOps.includes('domClick') && scriptingOps.includes('fill'));
 
-    // 2. Escalation on demand (e.g. inline JS dialog click or trusted:true click) attaches CDP, then auto-detaches after cdpIdleDetachMs!
+    // 2. A popup-approved action detaches before the tool returns.
     await daemon.handleAct({ tabId, steps: [{ action: 'click', selector: '#alert-trigger' }], returnView: 'none' });
     assert.ok(cdpCalls.includes('Input.dispatchMouseEvent'), 'needs_cdp_dialog must escalate to CDP');
-    assert.equal(ext.tabs.get(tabId).attached, true);
+    assert.equal(ext.tabs.get(tabId).attached, false);
 
     // Wait for fast auto-detach sweeper (~250ms idle + 500ms sweep tick)
     await new Promise((r) => setTimeout(r, 950));
@@ -1652,7 +1660,7 @@ test('Quiet Mode cross-origin iframes run snapshot, text, markdown, fill, select
             token,
             extensionId: PINNED_EXTENSION_ID,
             version: '0.1.0',
-            capabilities: { scriptingOps: true, scriptingFrames: true },
+            capabilities: { debuggerConsent: true, scriptingOps: true, scriptingFrames: true },
           }),
         );
       });
@@ -1963,7 +1971,7 @@ test('Push 4 safety controls: human-only /safety/* endpoints, presets, last-10 a
       });
       ext.ws = ws;
       ws.on('open', () => {
-        ws.send(JSON.stringify({ type: 'hello', token, extensionId: PINNED_EXTENSION_ID, version: '0.1.0' }));
+        ws.send(JSON.stringify({ type: 'hello', token, extensionId: PINNED_EXTENSION_ID, version: '0.1.0', capabilities: { debuggerConsent: true } }));
       });
       ws.on('message', (raw) => {
         const msg = JSON.parse(raw.toString('utf8'));
@@ -2061,7 +2069,7 @@ test('Push 4 safety controls: human-only /safety/* endpoints, presets, last-10 a
     const opened = await api('/tool/tabs', 'POST', { action: 'open', url: 'https://example.com', task: 'Audit' });
     const tabId = opened.json.tabId;
     for (let i = 0; i < 12; i++) {
-      await api('/tool/view', 'POST', { tabId, mode: 'outline' });
+      assert.equal((await api('/tool/view', 'POST', { tabId, mode: 'outline' })).status, 200);
     }
     await new Promise((r) => setTimeout(r, 30));
     const statusAfter = await api('/safety/status');

@@ -97,7 +97,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     extensionId?: string;
     version?: string;
     userAgent?: string;
-    capabilities?: { scriptingOps?: boolean; scriptingFrames?: boolean };
+    capabilities?: { debuggerConsent?: boolean; scriptingOps?: boolean; scriptingFrames?: boolean };
   } = {};
   private extWaiters: Array<{ resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
 
@@ -342,6 +342,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
       if (this.extSocket === ws) {
         this.extSocket = null;
         this.extReady = false;
+        this.engine.onBridgeDisconnected();
         for (const [id, pending] of this.pendingCalls.entries()) {
           clearTimeout(pending.timer);
           pending.reject(new Error('Chrome extension disconnected while executing command'));
@@ -424,6 +425,15 @@ export class T3BrowseDaemon implements ExtensionBridge {
     await this.waitForExtension(45_000);
     if (!this.isConnected()) {
       throw new Error('Chrome extension is not connected.');
+    }
+    if (method === 'debugger.attach') throw new Error('Direct debugger attachment is disabled.');
+    if (method === 'debugger.authorize' || method === 'debugger.send') {
+      if (!this.extInfo.capabilities?.debuggerConsent) {
+        throw new Error('Debugger blocked. Reload the updated t3Browse extension in Chrome. Use outline, text or DOM actions meanwhile.');
+      }
+      if (method === 'debugger.send' && (!params?.permission || !params.operation)) {
+        throw new Error('Debugger blocked. This operation requires permission in the t3Browse popup.');
+      }
     }
     const id = crypto.randomUUID();
     return new Promise<T>((resolve, reject) => {
@@ -585,7 +595,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         for (const id of this.engine.getIdleCdpTabs(this.cdpIdleDetachMs, Date.now())) {
           if (this.activeOperations.has(id) || !this.isConnected()) continue;
           try {
-            await this.call('debugger.detach', { tabId: id });
+            await this.call('debugger.detach', { tabId: id, idle: true });
             this.engine.onTabDetached(id);
           } catch { /* Retry after the next idle check. */ }
         }
@@ -627,7 +637,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
   private async cleanIdleTabs(clientId: string, tabIds: number[], borrowed: boolean): Promise<void> {
     const snapshot = new Map(tabIds.map((id) => [id, this.tabTouchTimes.get(id)!]));
     const result = borrowed
-      ? await this.call<{ released: number[]; missing?: number[] }>('tabs.release', { clientId, tabIds, idle: true })
+      ? await this.call<{ released: number[]; missing?: number[] }>('tabs.release', { clientId, tabIds, idle: this.clients.get(clientId)?.disconnectedAt === undefined })
       : await this.call<{ closedOwned: number[]; kept?: number[]; missing?: number[] }>(
           'tabs.finishTask', { clientId, tabIds, includeKeepOpen: false },
         );
@@ -724,7 +734,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         client.tasks.add(task);
         this.touchTab(info.tabId, 'owned', info.keepOpen ?? input.keepOpen ?? false, client.clientId);
 
-        if (url !== 'about:blank' && !(info.status === 'complete' && info.url && info.url !== 'about:blank')) {
+        if (this.hasScriptingOps() && url !== 'about:blank' && !(info.status === 'complete' && info.url && info.url !== 'about:blank')) {
           await this.withTabOperation(info.tabId, () =>
             this.engine.waitForLoadState(info.tabId, 'domcontentloaded', 3000, true)).catch(() => undefined);
         }
@@ -1023,7 +1033,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
       const lines = [
         `t3Browse daemon v${APP_VERSION} (${APP_BUILD_HASH}) on 127.0.0.1:${this.port}`,
         `Extension: ${extStatus.connected ? `connected (${extStatus.extensionId ?? this.extInfo.extensionId})` : 'NOT CONNECTED yet (calling `tabs` waits up to 35s for Chrome to wake; otherwise load dist/extension in chrome://extensions)'}`,
-        `Mode: ${this.hasScriptingOps() ? `Hybrid Quiet Mode (chrome.scripting default; ${Math.round(this.cdpIdleDetachMs / 1000)}s CDP auto-detach)` : `CDP Mode (${Math.round(this.cdpIdleDetachMs / 1000)}s auto-detach; reload extension for Quiet Mode)`}`,
+        `Mode: ${this.extInfo.capabilities?.debuggerConsent ? 'Quiet by default (debugger requires temporary popup permission)' : 'Debugger disabled (reload the updated Chrome extension)'}`,
         `Safety: ${extStatus.paused ? 'PAUSED (resume in Chrome toolbar popup or `t3browse resume`)' : 'active'} | protected domains: ${extStatus.protectedDomains?.length ?? 0}${extStatus.protectedDomains?.length ? ` (${extStatus.protectedDomains.slice(0, 5).join(', ')})` : ''}`,
         `Active tabs: ${extStatus.ownedTabIds.length} owned, ${extStatus.borrowedTabIds.length} borrowed, ${extStatus.attachedTabIds.length} debugger-attached`,
       ];

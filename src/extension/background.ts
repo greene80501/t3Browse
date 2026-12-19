@@ -236,8 +236,7 @@ async function setPausedState(paused: boolean): Promise<ReturnType<typeof getSaf
   safety.paused = paused;
   await saveSafety();
   if (safety.paused) {
-    const ids = Array.from(attachedTabs);
-    for (const id of ids) await detachDebugger(id);
+    await revokeAllDebuggers('paused');
   }
   await updateBadge();
   return getSafetySnapshot();
@@ -456,6 +455,7 @@ async function connect(): Promise<void> {
       version: manifest.version,
       userAgent: navigator.userAgent,
       capabilities: {
+        debuggerConsent: true,
         scriptingOps: typeof chrome.scripting?.executeScript === 'function',
         scriptingFrames:
           typeof chrome.scripting?.executeScript === 'function' &&
@@ -512,6 +512,7 @@ async function connect(): Promise<void> {
     wsReady = false;
     connectedPort = null;
     stopPing();
+    void revokeAllDebuggers('disconnected');
     void updateBadge();
     scheduleReconnect();
   });
@@ -523,75 +524,128 @@ async function connect(): Promise<void> {
 
 // ── Debugger Hub ──────────────────────────────────────────────────────────
 
-async function ensureAttached(tabId: number): Promise<void> {
-  if (attachedTabs.has(tabId)) return;
+// Only the extension popup can approve a request. A restart discards every permission.
+interface DebugPermission {
+  tabId: number;
+  origin: string;
+  operation: string;
+  id: string;
+  approved: boolean;
+  expiresAt: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
 
-  const existingLock = attachLocks.get(tabId);
-  if (existingLock) {
-    await existingLock;
-    return;
+const permissions = new Map<number, DebugPermission>();
+
+function logDebugger(request: DebugPermission, reason: string): void {
+  const label = `Debugger ${reason} on #${request.tabId} (${request.operation})`;
+  lastAction = { label, ts: Date.now() };
+  actionLog = [lastAction, ...actionLog].slice(0, MAX_ACTION_LOG);
+}
+
+function revokePermission(tabId: number, reason: string): void {
+  const grant = permissions.get(tabId);
+  if (!grant) return;
+  permissions.delete(tabId);
+  clearTimeout(grant.timer);
+  logDebugger(grant, reason);
+}
+
+function scheduleExpiry(request: DebugPermission): void {
+  clearTimeout(request.timer);
+  request.expiresAt = Date.now() + 60_000;
+  request.timer = setTimeout(() => {
+    if (permissions.get(request.tabId) === request) void detachDebugger(request.tabId, 'expired');
+  }, 60_000);
+}
+
+function sameOrigin(url: string, origin: string): boolean {
+  try { return new URL(url).origin === origin; } catch { return false; }
+}
+
+async function requestDebugger(tabId: number, operation: string): Promise<{ id: string; expiresAt: number }> {
+  const tab = await chrome.tabs.get(tabId);
+  if (safety.paused || !wsReady || !tab.url || !/^https?:/i.test(tab.url) || !operation || operation.length > 200) {
+    throw new Error('Debugger unavailable. Use DOM actions or a shorter operation.');
   }
+  assertUrlNotProtected(tab.url);
+  const origin = new URL(tab.url).origin;
+  let grant = permissions.get(tabId);
+  if (grant && (grant.operation !== operation || grant.origin !== origin || grant.expiresAt <= Date.now())) {
+    if (grant.approved) throw new Error('Another debugger operation has permission. Stop it in the popup first.');
+    revokePermission(tabId, 'replaced');
+    grant = undefined;
+  }
+  if (!grant) {
+    grant = { tabId, origin, operation, id: crypto.randomUUID(), expiresAt: 0, approved: false };
+    permissions.set(tabId, grant);
+    scheduleExpiry(grant);
+    logDebugger(grant, 'blocked');
+  }
+  if (!grant.approved) {
+    throw new Error(`Debugger blocked for ${operation} on tab #${tabId}. Try outline, text or DOM actions. ` +
+      'If required, the user can allow this operation in the t3Browse popup. Chrome will show a debugging banner. Check for completed steps before retrying.');
+  }
+  return { id: grant.id, expiresAt: grant.expiresAt };
+}
 
+function requirePermission(tabId: number, operation: string, permission: string): DebugPermission {
+  const grant = permissions.get(tabId);
+  if (safety.paused || !wsReady || !grant?.approved || grant.id !== permission ||
+      grant.operation !== operation || grant.expiresAt <= Date.now()) {
+    throw new Error('Debugger blocked. No current popup permission for this operation and tab.');
+  }
+  return grant;
+}
+
+async function ensureAttached(tabId: number, operation: string, permission: string): Promise<void> {
+  const grant = requirePermission(tabId, operation, permission);
+  if (attachedTabs.has(tabId)) return;
+  const existingLock = attachLocks.get(tabId);
+  if (existingLock) return existingLock;
   const op = (async () => {
-    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
-    if (!tab) throw new Error(`Tab ${tabId} no longer exists`);
-    if (isRestrictedChromeUrl(tab.url ?? '')) {
-      throw new Error(
-        `Cannot attach debugger to Chrome internal/restricted page (${tab.url}). Navigate to a normal http(s) URL first.`,
-      );
-    }
-
-    try {
-      await chrome.debugger.attach({ tabId }, '1.3');
-      attachedTabs.add(tabId);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/already attached/i.test(msg)) {
-        attachedTabs.add(tabId);
-      } else {
-        throw new Error(`Failed to attach debugger to tab ${tabId}: ${msg}`);
-      }
-    }
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.url || !sameOrigin(tab.url, grant.origin)) throw new Error('The site changed. Request permission again.');
+    assertUrlNotProtected(tab.url);
+    requirePermission(tabId, operation, permission);
+    await chrome.debugger.attach({ tabId }, '1.3');
+    attachedTabs.add(tabId);
+    requirePermission(tabId, operation, permission);
+    logDebugger(grant, 'attached');
     await updateBadge();
   })();
-
   attachLocks.set(tabId, op);
-  try {
-    await op;
-  } finally {
-    attachLocks.delete(tabId);
-  }
+  try { await op; } finally { attachLocks.delete(tabId); }
 }
 
-async function detachDebugger(tabId: number): Promise<void> {
-  if (!attachedTabs.has(tabId)) {
-    // Still attempt best-effort detach in case worker restarted while attached
-    await chrome.debugger.detach({ tabId }).catch(() => undefined);
-    return;
-  }
-  attachedTabs.delete(tabId);
+async function revokeAllDebuggers(reason: string): Promise<void> {
+  const ids = new Set([...permissions.keys(), ...attachedTabs]);
+  await Promise.all([...ids].map((id) => detachDebugger(id, reason)));
+}
+
+async function detachDebugger(tabId: number, reason = 'detached'): Promise<void> {
+  revokePermission(tabId, reason);
+  const attached = attachedTabs.delete(tabId);
   await chrome.debugger.detach({ tabId }).catch(() => undefined);
-  await updateBadge();
+  if (attached) {
+    sendWire({ type: 'event', event: 'tab.detached', payload: { tabId, reason } });
+    await updateBadge();
+  }
 }
 
-async function sendCdp(tabId: number, method: string, params?: Record<string, unknown>): Promise<unknown> {
-  await ensureAttached(tabId);
-  const key = String(tabId);
-  if (state.ownedTabs[key]) {
-    state.ownedTabs[key]!.lastUsedAt = Date.now();
-  } else if (state.borrowedTabs[key]) {
-    state.borrowedTabs[key]!.lastUsedAt = Date.now();
-  }
+async function sendCdp(
+  tabId: number, operation: string, permission: string, method: string, params?: Record<string, unknown>,
+): Promise<unknown> {
+  requirePermission(tabId, operation, permission);
   try {
+    await ensureAttached(tabId, operation, permission);
+    requirePermission(tabId, operation, permission);
+    const tracked = state.ownedTabs[String(tabId)] ?? state.borrowedTabs[String(tabId)];
+    if (tracked) tracked.lastUsedAt = Date.now();
     return await chrome.debugger.sendCommand({ tabId }, method, params);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // If Chrome detached under us (e.g. tab navigated/reloaded or user dismissed), retry attach once
-    if (/not attached|detached|no target/i.test(msg)) {
-      attachedTabs.delete(tabId);
-      await ensureAttached(tabId);
-      return await chrome.debugger.sendCommand({ tabId }, method, params);
-    }
+    // Never retry after Chrome or the user has detached. A failed first command can leave Chrome attached.
+    await detachDebugger(tabId, 'failed');
     throw err;
   }
 }
@@ -889,10 +943,6 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
       : Promise.resolve(),
   ]);
 
-  if (params.attach === true && !isRestrictedChromeUrl(url)) {
-    await ensureAttached(tabId).catch(() => undefined);
-  }
-
   void updateBadge();
   const [freshTab, groupMap] = await Promise.all([chrome.tabs.get(tabId), getGroupMap()]);
   return toTabInfo(freshTab, groupMap);
@@ -944,10 +994,6 @@ async function attachUserTab(params: Record<string, unknown>): Promise<ChromeTab
     } finally {
       requestedFocus.delete(tabId);
     }
-  }
-
-  if (params.attach === true) {
-    await ensureAttached(tabId);
   }
 
   await updateBadge();
@@ -1070,7 +1116,7 @@ async function releaseTabs(params: Record<string, unknown>): Promise<{ released:
   for (const tabId of rawIds) {
     if (!Number.isInteger(tabId)) continue;
     assertOwner(tabId, owner(params));
-    await detachDebugger(tabId);
+    if (!params.idle || attachedTabs.has(tabId)) await detachDebugger(tabId);
     const key = String(tabId);
     if (state.borrowedTabs[key]) {
       delete state.borrowedTabs[key];
@@ -1141,6 +1187,7 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
     }
   }
 
+  for (const id of kept) await detachDebugger(id);
   const closedOwned: number[] = [];
   for (const tabId of ownedToClose) {
     const outcome = await safelyRemoveOwnedTab(tabId, includeKeepOpen);
@@ -1514,6 +1561,7 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
       req.method === 'tabs.captureVisible' ||
       req.method === 'scripting.op' ||
       req.method === 'scripting.listFrames' ||
+      req.method === 'debugger.authorize' ||
       req.method === 'debugger.attach' ||
       req.method === 'debugger.send' ||
       req.method === 'window.resize'
@@ -1642,16 +1690,23 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
         result = await listDownloads(params);
         break;
       case 'debugger.attach':
-        await ensureAttached(Number(params.tabId));
-        result = { tabId: Number(params.tabId), attached: true };
+        throw new Error('Direct debugger attachment is disabled.');
+      case 'debugger.authorize':
+        result = await requestDebugger(Number(params.tabId), String(params.operation ?? ''));
         break;
       case 'debugger.detach':
-        await detachDebugger(Number(params.tabId));
+        if (params.permission && permissions.get(Number(params.tabId))?.id !== params.permission) {
+          result = { tabId: Number(params.tabId), attached: attachedTabs.has(Number(params.tabId)) };
+          break;
+        }
+        if (!params.idle || attachedTabs.has(Number(params.tabId))) await detachDebugger(Number(params.tabId));
         result = { tabId: Number(params.tabId), attached: false };
         break;
       case 'debugger.send':
         result = await sendCdp(
           Number(params.tabId),
+          String(params.operation ?? ''),
+          String(params.permission ?? ''),
           String(params.method),
           (params.params as Record<string, unknown> | undefined) ?? undefined,
         );
@@ -1704,7 +1759,7 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
 // ── Chrome Event Listeners ────────────────────────────────────────────────
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (source.tabId === undefined) return;
+  if (source.tabId === undefined || safety.paused || !permissions.get(source.tabId)?.approved) return;
   sendWire({
     type: 'event',
     event: 'cdp',
@@ -1718,6 +1773,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
+  revokePermission(source.tabId, reason);
   attachedTabs.delete(source.tabId);
   void updateBadge();
   sendWire({
@@ -1730,6 +1786,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     await loadState();
+    revokePermission(tabId, 'closed');
     attachedTabs.delete(tabId);
     const key = String(tabId);
     const wasTracked = Boolean(state.ownedTabs[key] || state.borrowedTabs[key]);
@@ -1748,6 +1805,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.pinned === true) void preserveOnTakeover(tabId);
   const nextUrl = changeInfo.url ?? tab.url;
+  const grant = permissions.get(tabId);
+  if (grant && changeInfo.url && !sameOrigin(changeInfo.url, grant.origin)) {
+    void detachDebugger(tabId, 'site changed');
+  }
   if (!nextUrl || safety.protectedDomains.length === 0) return;
   if (!attachedTabs.has(tabId) && !state.borrowedTabs[String(tabId)]) return;
   if (matchProtectedDomain(nextUrl, safety.protectedDomains)) {
@@ -1881,7 +1942,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           }
         : null;
 
-      sendResponse({ ...base, borrowedDetails, activeTab: activeInfo });
+      const debuggerRequests = [...permissions.values()].map(({ tabId, operation, origin, id, approved, expiresAt }) =>
+        ({ tabId, operation, origin, id, approved, expiresAt }));
+      sendResponse({ ...base, borrowedDetails, activeTab: activeInfo, debuggerRequests });
+      return;
+    }
+    if (msg?.type === 'popup:debugger') {
+      const request = permissions.get(msg.tabId);
+      if (_sender.url !== chrome.runtime.getURL('popup.html') || !request || msg.id !== request.id) {
+        sendResponse({ ok: false });
+        return;
+      }
+      if (msg.allow === true && !request.approved && !safety.paused && wsReady && request.expiresAt > Date.now()) {
+        request.approved = true;
+        scheduleExpiry(request);
+        logDebugger(request, 'allowed');
+      } else {
+        await detachDebugger(request.tabId, 'revoked');
+      }
+      sendResponse({ ok: true });
       return;
     }
     if (msg?.type === 'popup:set_paused') {
@@ -1936,7 +2015,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     if (msg?.type === 'popup:detach_all') {
       const ids = Array.from(attachedTabs);
-      for (const id of ids) await detachDebugger(id);
+      await revokeAllDebuggers('stopped');
       state.borrowedTabs = {};
       await saveState();
       await updateBadge();
@@ -1944,6 +2023,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return;
     }
     if (msg?.type === 'popup:reconnect') {
+      await revokeAllDebuggers('reconnecting');
       if (ws) {
         const old = ws;
         ws = null;

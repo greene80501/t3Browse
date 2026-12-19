@@ -87,6 +87,11 @@ export async function executeRunScript(
     return res.text;
   };
 
+  function withPage<T>(operation: string, fn: (id: number) => Promise<T>): Promise<T> {
+    const id = requireTab();
+    return ctx.engine.withTabLock(id, () => fn(id), operation);
+  }
+
   const page = {
     get tabId() {
       return activeTabId;
@@ -159,7 +164,7 @@ export async function executeRunScript(
       doStep({ action: 'upload', ...normalizeTarget(target), files }),
     dialog: (accept = true, promptText?: string) => doStep({ action: 'dialog', accept, promptText }),
     eval: async <T = unknown>(expression: string, mainWorld = false): Promise<T> =>
-      ctx.engine.evalInTab<T>(requireTab(), expression, { mainWorld }),
+      withPage('eval', (id) => ctx.engine.evalInTab<T>(id, expression, { mainWorld })),
     outline: async () => (await ctx.engine.view(requireTab(), { mode: 'outline' })).text,
     snapshot: async (opts?: Omit<ViewToolInput, 'mode' | 'tabId'>) =>
       (await ctx.engine.view(requireTab(), { ...opts, mode: 'snapshot' })).text,
@@ -259,8 +264,8 @@ export async function executeRunScript(
       (await ctx.engine.manageTab(requireTab(), { action: 'capture_start', ...opts })).text,
     captureStop: async (opts?: { console?: boolean; network?: boolean }) =>
       (await ctx.engine.manageTab(requireTab(), { action: 'capture_stop', ...opts })).text,
-    url: () => ctx.engine.getTabUrl(requireTab()),
-    title: () => ctx.engine.getTabTitle(requireTab()),
+    url: () => withPage('url', (id) => ctx.engine.getTabUrl(id)),
+    title: () => withPage('title', (id) => ctx.engine.getTabTitle(id)),
     get state() {
       return getTabState();
     },

@@ -112,6 +112,7 @@ export type ExtMethod =
   | 'scripting.op'
   | 'scripting.listFrames'
   | 'downloads.list'
+  | 'debugger.authorize'
   | 'debugger.attach'
   | 'debugger.detach'
   | 'debugger.send'
@@ -167,6 +168,7 @@ export interface ExtToDaemonHello {
   version: string;
   userAgent?: string;
   capabilities?: {
+    debuggerConsent?: boolean;
     scriptingOps?: boolean;
     scriptingFrames?: boolean;
   };

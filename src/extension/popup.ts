@@ -32,6 +32,14 @@ interface LastActionItem {
 }
 
 interface PopupStatus {
+  debuggerRequests?: {
+    tabId: number;
+    operation: string;
+    origin: string;
+    id: string;
+    approved: boolean;
+    expiresAt: number;
+  }[];
   connected: boolean;
   port: number | null;
   extensionVersion?: string;
@@ -244,6 +252,32 @@ function renderSessions(status: PopupStatus): void {
   sessionsBody.innerHTML = `<div class="list">${rows.join('')}</div>`;
 }
 
+const debuggerRequests = document.getElementById('debuggerRequests')!;
+debuggerRequests.addEventListener('click', async (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-grant]');
+  if (!button || !event.isTrusted) return;
+  await chrome.runtime.sendMessage({
+    type: 'popup:debugger', tabId: Number(button.dataset.tab), id: button.dataset.grant, allow: button.dataset.allow === 'true',
+  });
+  await refresh();
+});
+
+function renderDebuggerRequests(status: PopupStatus): void {
+  const requests = status.debuggerRequests ?? [];
+  debuggerRequests.hidden = !requests.length || Boolean(status.paused);
+  debuggerRequests.innerHTML = requests.map(({ tabId, operation, origin, id, approved, expiresAt }) => {
+    const attrs = `data-tab="${tabId}" data-grant="${escapeHtml(id)}"`;
+    const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+    return `<div style="padding:8px;overflow-wrap:anywhere">
+      <strong>Debugger ${approved ? 'allowed' : 'blocked'} for ${escapeHtml(operation)}</strong>
+      <div>Tab #${tabId} · ${escapeHtml(origin)}</div>
+      <div>Chrome will show a debugging banner. ${approved ? `Expires in ${remaining}s.` : ''}</div>
+      ${approved ? '' : `<button class="btn xs" ${attrs} data-allow="true">Allow for 60 seconds</button>`}
+      <button class="btn xs" ${attrs}>${approved ? 'Stop' : 'Dismiss'}</button>
+    </div>`;
+  }).join('');
+}
+
 async function refresh(): Promise<void> {
   const status = (await chrome.runtime.sendMessage({ type: 'popup:status' })) as PopupStatus | undefined;
   if (!status) return;
@@ -252,6 +286,7 @@ async function refresh(): Promise<void> {
     versionTag.textContent = `v${status.extensionVersion}`;
   }
 
+  renderDebuggerRequests(status);
   latestPaused = Boolean(status.paused);
   pausedBanner.style.display = latestPaused ? 'flex' : 'none';
   pauseBtn.classList.toggle('paused', latestPaused);
