@@ -19,7 +19,7 @@
 
 > **Unofficial community project:** `t3Browse` is an independent, open-source MCP companion built to work alongside [T3 Code](https://github.com/pingdotgg/t3code) and other MCP coding agents. It is **not** affiliated with, endorsed by, or maintained by T3 Tools, Inc.
 
-t3Browse connects directly to your existing Google Chrome window via a lightweight MV3 extension and resident localhost daemon. Your agents get your live logins, cookies, and already-open tabs — organized into named Chrome tab groups, running silently in **Hybrid Quiet Mode** with **zero debugging banner**, and using **95–98% fewer tokens** than raw HTML or Playwright dumps.
+t3Browse connects coding agents to your running Chrome profile through an extension and a local daemon. Agents can use existing sign-ins and read sites in a reusable background tab. Chrome's debugger requires approval in the extension popup.
 
 Configure it once in T3 Code (`~/.t3/userdata/settings.json`), and every provider T3 Code runs — **Claude Code**, **Codex**, **Grok Build**, **OpenCode**, **Antigravity**, **Kiro**, and **ACP agents** — gets real-Chrome control automatically.
 
@@ -34,7 +34,7 @@ T3 Code's built-in preview browser (`preview_*`) is great for localhost dev serv
 | **Live Chrome logins / SSO / 2FA** | One-time cookie import (blocked on Windows Chrome by app-bound encryption) | Yes | **Yes** — Windows, macOS & Linux |
 | **Works across all T3 Code providers** | Yes | Direct Anthropic `/login` only | **Yes** — Claude, Codex, Grok Build, OpenCode, Antigravity, Kiro, ACP |
 | **Share your existing Chrome tabs in place** | No | Partial | **Yes** — never moves, regroups, or closes your tabs |
-| **Chrome debugging banner** | N/A | Shown during debugger ops | **None** on everyday reads & DOM actions (5s CDP auto-detach) |
+| **Chrome debugging banner** | N/A | Shown during debugger ops | Only after temporary approval in the popup |
 | **Token budget** | Full DOM / screenshots | Standard | **95–98% smaller** (`outline` → `section` → `diff`, 456–1,337 schema tok) |
 | **Human-only kill switch & site blocklist** | Take control | Per-action prompts | **Global Pause + Protected Sites** (banking/password presets, unreachable by agents) |
 
@@ -45,10 +45,10 @@ See the **[T3 Code Integration Guide](./docs/t3-code.md)** for setup with `Setti
 ## What you get
 
 - **Native T3 Code setup.** `t3browse setup` auto-detects and writes directly to `~/.t3/userdata/settings.json` (honoring `T3CODE_HOME`), plus standalone Claude Code, Codex, Antigravity, OpenCode, Grok Build / Cursor, Kiro, fx, and Claude Desktop.
-- **Your real Chrome.** No extra browser window, no headless profile, no re-logging into GitHub, Vercel, Linear, AWS, or docs, and zero per-action permission popups after one-time setup.
-- **Hybrid Quiet Mode (Zero Debugging Bar).** Everyday reads (`outline`, `text`, `markdown`, `html`, `tables`, `links`, `find`, `extract`, `snapshot`, `diff`), active viewport screenshots, navigation, scrolling, and standard DOM actions — including **cross-origin iframes** — run via `chrome.scripting` + `chrome.tabs` without attaching `chrome.debugger`.
-- **On-Demand CDP with 5s Auto-Detach.** Operations that strictly require Chrome DevTools Protocol (`network`/`console` capture, `route` mocking/blocking, `pdf`, full-page/annotated screenshots, device emulation, `<canvas>`/`contentEditable` trusted input, file upload, JS dialogs) attach on demand and automatically detach after **5 seconds** of idle time.
-- **Named Task Tab Groups & Zero Tab Leaks.** Agent-created tabs live in color-coded Chrome tab groups (one per task) and close automatically on `finish`, idle TTL, or MCP client exit. Your own tabs can be shared in place (`tabs use`) without moving, regrouping, or closing them.
+- **Use existing tabs in place.** Agents can read your open tabs without moving them into task groups.
+- **Reuse a reading tab.** Sequential visits share one temporary background tab per task. Chrome groups simultaneous tabs by default.
+- **Keep selected results.** Keep the original page and its history before cleanup. The popup lists individual tabs and lets you keep or close them.
+- **Control debugger access.** Ordinary navigation and page reads use Chrome's tabs and scripting APIs. Advanced operations require a temporary approval.
 - **Built-in Safety & Redaction.** Human-only Pause/Resume kill switch, Protected Sites domain blocklist with banking & password-manager presets, live last-10 Activity log in the extension popup, and automatic secret/PII redaction across snapshots, `rawHtml`, `extract`, `network` bodies, and `storage`/`cookies`.
 - **Fast & Lean.** Thin 15 KB standalone MCP entrypoint (`dist/mcp.mjs`), resident daemon with build-hash auto-reload, and single-source-of-truth DOM engine (`src/shared/dom-ops.ts`).
 
@@ -118,7 +118,7 @@ t3browse doctor
 
 | Tool | Purpose |
 | :--- | :--- |
-| **`tabs`** | `list`, `open` (into a named Chrome tab group), `use` (share an existing user tab in place by URL/title/`active`), `close`, `release`, `finish`, `group`. Supports inline `view` on `open`/`use` for 1-turn page load + read. |
+| **`tabs`** | Use `visit` for sequential reads, `open` for separate tabs and `use` for existing user tabs. Manage them with `list`, `group`, `keep`, `finish`, `release` and `close`. |
 | **`view`** | Progressive-disclosure reader & inspector: `outline`, `text`, `markdown`, clean `html` (or redacted `rawHtml`), `tables`, `links`, `find`, `extract` (CSS selector map `{ field: "css[@attr]" }` / `{ rows: { selector, fields } }`), `snapshot`, `diff`, `screenshot` (with optional Set-of-Marks `annotate: true`), `console`, `network` (smart JSON digest + secret redaction), `downloads`, and `pdf`. Lossless pagination via `offset` / `maxChars`. |
 | **`act`** | Batched browser actions with auto-wait and automatic compact `diff` return: `click`, `dblclick`, `hover`, `fill`, `type`, `press`, `select`, `check`, `scroll` (window or inner scroll container), `goto`, `back`, `forward`, `reload`, `wait` (text, selector, `responseUrl`/`status`, or `download`), `drag`, `upload`, `dialog`. Targets by `[eN]` ref, CSS selector, `label`, `text`, `role`, or `x`/`y`. |
 | **`run`** | Async JavaScript code-mode sandbox (`page` + `tabs` helpers) for multi-step workflows, parallel tab scraping, `page.extract()`, `page.storage()`, `page.route()`/`page.unroute()`, and `page.downloads()` in a single agent turn. |
@@ -126,15 +126,31 @@ t3browse doctor
 
 ---
 
-## Hybrid Quiet Mode vs. On-Demand CDP
+## Tab lifetime
 
-| Operation | Execution Path | Chrome Debugging Bar |
-| :--- | :--- | :--- |
-| `outline`, `text`, `markdown`, `html`, `tables`, `links`, `find`, `extract`, `snapshot`, `diff` | `chrome.scripting.executeScript` (main frame + cross-origin iframes) | **None** |
-| Standard `click`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `drag` (including cross-origin iframes) | `chrome.scripting.executeScript` | **None** |
-| Active viewport `screenshot`, `goto`, `back`, `forward`, `reload`, `storage` (web storage) | `chrome.tabs` + `chrome.scripting` | **None** |
-| `<canvas>` / `contentEditable` trusted clicks, `trusted: true`, `upload`, `dialog`, `pdf`, full-page / clipped / annotated screenshots, `cookies` | On-demand `chrome.debugger` (auto-detaches after **5s** idle) | Brief (~5s), then clears |
-| `network` / `console` capture, `emulate`, `route` (CDP `Fetch`), `waitForResponse` | `chrome.debugger` while active (`waitForResponse` cleans up immediately in `finally`) | Active only while enabled |
+Use one task name per assignment. Separate MCP client sessions can use identical task names. A group title alone never establishes ownership. Choose a unique name for concurrent tasks that share one client.
+
+| User request | Agent action |
+| --- | --- |
+| Read several pages in sequence | Call `tabs({action:"visit",task,url,view:"outline"})` for each URL. |
+| Compare pages at the same time | Use `open` for extra tabs. Close each extra when its work ends. For parallel reads in `run`, `tabs.read({task,url})` closes its own temporary tab after extraction. |
+| Keep the current result | Call `tabs({action:"keep",tabId})` immediately. Use `keepOpen:true` when opening a known result. |
+| Keep the group | Call `tabs({action:"keep",task})`. |
+| Finish with selected results | Call `tabs({action:"finish",task,keepTabIds:[id]})`. Omit the array to clean up all temporary tabs. Verify the returned IDs. |
+| Close a result even if previously kept | Call `tabs({action:"close",tabId})`. An explicit `close` with only a task name includes all kept tabs in that task. |
+| Stop using a personal tab | Call `tabs({action:"release",tabId})`. The tab stays open. |
+
+Set `grouping` to `auto` (default), `always` or `never` when creating a tab. Selecting or pinning a temporary background tab protects it against automatic cleanup. The extension checks for changed form fields before it reuses a reading tab. Keep important work explicitly.
+
+Agents should finish each task even on errors. A connected MCP process can outlive a conversation. The daemon uses a five-minute idle limit and a three-second grace period after client disconnect by default. It checks ownership again on reconnect. After three failed automatic removals, the popup shows the remaining tab for manual retry. A browser restart or extension reload can clear Chrome session storage. t3Browse leaves unrecognized tabs alone. Use the popup to close kept results after the original client exits.
+
+## Debugger approval
+
+Chrome shows a warning when the debugger attaches. The extension blocks attachment by default. A blocked operation appears in the popup with its tab ID, origin and operation type. If you approve it, retry that operation within 60 seconds. Approval covers that operation type on the specified tab and origin. Check any completed steps before retrying a batch.
+
+Ordinary page reads and visible viewport screenshots can run without the debugger. Background or full-page screenshots, trusted input, file uploads, JavaScript evaluation and capture may require approval. The extension detaches after a single operation. Capture, emulation, routing and pending dialogs can hold the permission for at most 60 seconds. Dismissing Chrome's warning revokes permission. Console and network reads only return recorded data. Start recording explicitly with `capture_start`.
+
+After updating, build the project and reload the installed t3Browse extension at `chrome://extensions`. Start a new MCP client session to pick up the latest tool schema.
 
 ---
 
@@ -167,9 +183,12 @@ t3browse protect [list | add <domain> | remove <domain> | preset]
 
 # Direct browser control from terminal
 t3browse tabs list [--query <q>]
+t3browse tabs visit <url> --task "<name>" --view outline
 t3browse tabs open <url> --task "<name>" [--view outline|snapshot|text|markdown] [--focus]
 t3browse tabs use [url] [--active] [--title <t>] [--view outline|snapshot|text|markdown]
-t3browse tabs finish [--task "<name>"]
+t3browse tabs keep [--tab <id> | --task "<name>"]
+t3browse tabs close [--tab <id> | --task "<name>"]
+t3browse tabs finish [--task "<name>"] [--keep-tabs 12,34]
 t3browse view [--tab <id>] [--mode outline|text|markdown|html|tables|links|find|extract|snapshot|diff|screenshot|console|network|downloads|pdf] [--offset N] [--annotate]
 t3browse act <action> [target] [value] [--tab <id>] [--label <lbl>] [--response-url <pat>] [--download]
 t3browse run "<code>" [--tab <id>]

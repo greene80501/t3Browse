@@ -14,7 +14,7 @@ T3 Code ships with an awesome built-in preview browser (`preview_*`) for localho
 | **Live Chrome cookies / SSO / 2FA** | One-time copy only (unavailable for Chrome on Windows due to app-bound encryption) | Yes | **Yes** (Windows, macOS, Linux) |
 | **Works with every T3 Code provider** | Yes | Claude direct `/login` only (no Codex, Antigravity, OpenCode, API keys, Bedrock/Vertex) | **Yes** — Claude Code, Codex, Grok Build, OpenCode, Antigravity, Kiro & ACP |
 | **Reuse your open Chrome tabs in place** | No (separate browser) | Partial | **Yes** — `tabs use` never moves, regroups, or closes your tabs |
-| **Chrome debugging banner** | N/A | Shows bar during debugger ops | **None** on everyday reads & DOM actions (Hybrid Quiet Mode; CDP auto-detaches in 5s) |
+| **Chrome debugging banner** | N/A | Shows bar during debugger ops | Only after approval in the t3Browse popup |
 | **Token efficiency** | Full snapshots / screenshots | Standard | **95–98% fewer tokens** (`outline` → `section` → `diff`, 456–1,337 schema tokens) |
 | **Human-only safety kill switch & site blocklist** | Take control button | Claude permission prompts | **Global Pause + Protected Sites** (banking/password-manager presets, unreachable by agents) |
 
@@ -106,7 +106,9 @@ t3browse skill uninstall
 The skill teaches agents:
 - Use `t3browse` for real Chrome (signed-in sites, open tabs, cross-provider tasks, scraping) and `preview_*` for T3 Code's side-panel dev preview and recordings.
 - Call `tabs` directly on turn 1 (skipping `manage status`).
-- Use progressive disclosure (`outline` → targeted `section` → `diff`) and clean up task tab groups with `tabs finish`.
+- Use `visit` to reuse a temporary background tab. Close extra tabs after their last read.
+- Use `keep` before `finish` to preserve the exact result. Explicit task close includes kept tabs.
+- Use the extension popup for [temporary debugger approval](../README.md#debugger-approval).
 - Respect global Pause and Protected Sites without trying to bypass them.
 
 You can hide the skill per environment or per project in T3 Code via `disabledSkills` in **Settings → Tools** if needed.
@@ -144,7 +146,7 @@ T3 Code injects servers from `~/.t3/userdata/settings.json` on top of whatever e
 
 Because `t3Browse` runs as a single resident localhost daemon connected to your Chrome window:
 - **Mid-thread model/provider switches** (e.g. Claude Code handing off to Codex or Antigravity in the same T3 Code thread) share the exact same live Chrome window and cookies with zero cold-start penalty.
-- **Parallel T3 Code worktree threads** can each open their own named Chrome tab group (`task: "pr-review"`, `task: "docs-check"`) simultaneously without colliding, and automatically clean up their own tabs when each thread finishes.
+- Separate MCP clients isolate task tabs even when their group titles match. Choose distinct task names for parallel assignments in the same client.
 - **T3 Code remote environments:** `t3Browse` drives Chrome on the machine where the agent executes. On a headless Linux remote server without Chrome, keep using T3 Code's headless `preview_*` browser and enable `t3browse` on your local desktop environment.
 
 ---
