@@ -93,10 +93,11 @@ Usage:
   t3browse --version
 
 Tab commands:
-  t3browse tabs list [--query <q>]
+  t3browse tabs list [--task <name>] [--query <q>] [--tab <id>] [--active]
   t3browse tabs visit <url> --task <name> [--view outline|title|links|text|markdown]
-  t3browse tabs open <url> --task "<name>" [--view outline|snapshot|interactive|text|markdown|links|title] [--focus] [--keep-open] [--collapsed]
-  t3browse tabs use [url] [--active] [--title <t>] [--tab <id>] [--view outline|snapshot|text|markdown] [--open-if-missing] [--task "<name>"]
+  t3browse tabs open <url> --task "<name>" [--view outline|snapshot|interactive|text|markdown|links|title] [--focus] [--keep-open] [--grouping auto|always|never] [--collapsed]
+  t3browse tabs use [url] [--active] [--title <t>] [--tab <id>] [--view outline|snapshot|interactive|text|markdown|links|title] [--open-if-missing] [--task "<name>"]
+  t3browse tabs group <name> [--new-title <title>] [--color <color>] [--collapsed]
   t3browse tabs keep [--tab <id> | --task <name>]
   t3browse tabs close [--tab <id> | --task <name>] (includes kept tabs)
   t3browse tabs release [--tab <id>]
