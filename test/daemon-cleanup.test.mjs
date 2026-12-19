@@ -31,9 +31,9 @@ test('on reconnect, only expired tab IDs with a known owner are cleaned up, grou
   ]);
   await daemon.runSweep();
   assert.deepEqual(requests, [
-    { method: 'tabs.finishTask', clientId: 'a', tabIds: [1], includeKeepOpen: false },
+    { method: 'tabs.finishTask', clientId: 'a', tabIds: [1], includeKeepOpen: false, automatic: true },
     { method: 'tabs.release', clientId: 'a', tabIds: [3], idle: true },
-    { method: 'tabs.finishTask', clientId: 'b', tabIds: [2], includeKeepOpen: false },
+    { method: 'tabs.finishTask', clientId: 'b', tabIds: [2], includeKeepOpen: false, automatic: true },
   ]);
   assert.deepEqual([...daemon.tabTouchTimes.keys()], [4, 7]);
   assert.equal(daemon.clients.get('a').borrowedTabIds.size, 0);

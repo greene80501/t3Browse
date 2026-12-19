@@ -170,3 +170,16 @@ test('manual takeover protects a reading tab from reuse and idle cleanup', async
   assert.deepEqual((await f.finishTask(args)).kept, [1]);
   assert.deepEqual((await f.closeTabs(args)).closed, [1]);
 });
+
+test('stop automatic removal after three Chrome failures and allow explicit retry', async () => {
+  const f = fixture();
+  const remove = f.chrome.tabs.remove;
+  let attempts = 0;
+  f.chrome.tabs.remove = async () => { attempts++; throw Error('busy'); };
+  const args = { clientId: 'one', tabIds: [1] };
+  for (let i = 0; i < 4; i++) await f.finishTask({ ...args, automatic: true });
+  assert.equal(attempts, 3);
+  assert.equal(f.state.ownedTabs[1].closeFailures, 3);
+  f.chrome.tabs.remove = remove;
+  assert.deepEqual((await f.closeTabs(args)).closed, [1]);
+});

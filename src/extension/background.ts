@@ -35,6 +35,7 @@ interface OwnedTabRecord {
   reading?: boolean;
   grouping?: 'auto' | 'always' | 'never';
   keepGroup?: boolean;
+  closeFailures?: number;
   clientId: string;
   task: string;
   keepOpen: boolean;
@@ -1019,6 +1020,10 @@ async function safelyRemoveOwnedTab(tabId: number, includeKeepOpen: boolean): Pr
   const key = String(tabId);
   const record = state.ownedTabs[key];
   if (!record) return 'missing';
+  const failed = () => {
+    record.closeFailures = (record.closeFailures ?? 0) + 1;
+    return 'failed' as const;
+  };
   const protectedNow = () => state.ownedTabs[key] !== record || (record.keepOpen && !includeKeepOpen);
   try {
     await detachDebugger(tabId);
@@ -1030,14 +1035,14 @@ async function safelyRemoveOwnedTab(tabId: number, includeKeepOpen: boolean): Pr
       await ungroupBeforeClose([tab]);
       if (protectedNow()) return 'kept';
       await chrome.tabs.remove(tabId);
-      if ((await chrome.tabs.query({})).some(t => t.id === tabId)) return 'failed';
+      if ((await chrome.tabs.query({})).some(t => t.id === tabId)) return failed();
     }
     if (state.ownedTabs[key] === record) delete state.ownedTabs[key];
     await saveState();
     return tab ? 'closed' : 'missing';
   } catch {
     // Keep ownership until Chrome confirms removal. The next cleanup can retry.
-    return 'failed';
+    return failed();
   }
 }
 
@@ -1097,6 +1102,7 @@ async function closeTabs(params: Record<string, unknown>): Promise<{ closed: num
   }
 
   await pruneEmptyTaskGroups();
+  await saveState();
   await updateBadge();
   return { closed, detached, failed, missing };
 }
@@ -1146,6 +1152,7 @@ async function keepTabs(params: Record<string, unknown>): Promise<{ kept: number
   for (const id of ids) {
     const rec = state.ownedTabs[id]!;
     rec.keepOpen = true;
+    rec.closeFailures = 0;
     if (!Array.isArray(params.tabIds)) rec.keepGroup = true;
   }
   // Never confirm retention or start cleanup if the decision was not persisted.
@@ -1191,6 +1198,10 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
   for (const id of kept) await detachDebugger(id);
   const closedOwned: number[] = [];
   for (const tabId of ownedToClose) {
+    if (params.automatic && (state.ownedTabs[tabId]?.closeFailures ?? 0) >= 3) {
+      failed.push(tabId);
+      continue;
+    }
     const outcome = await safelyRemoveOwnedTab(tabId, includeKeepOpen);
     ({ closed: closedOwned, missing, failed, kept })[outcome].push(tabId);
   }
@@ -1943,9 +1954,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           }
         : null;
 
+      const ownedDetails = Object.entries(state.ownedTabs).map(([id, record]) => ({
+        tabId: Number(id), title: tabById.get(Number(id))?.title, failed: Boolean(record.closeFailures),
+      }));
       const debuggerRequests = [...permissions.values()].map(({ tabId, operation, origin, id, approved, expiresAt }) =>
         ({ tabId, operation, origin, id, approved, expiresAt }));
-      sendResponse({ ...base, borrowedDetails, activeTab: activeInfo, debuggerRequests });
+      sendResponse({ ...base, ownedDetails, borrowedDetails, activeTab: activeInfo, debuggerRequests });
       return;
     }
     if (msg?.type === 'popup:debugger') {
@@ -1987,6 +2001,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (clientId) results.push(await finishTask({ clientId, tabIds: Object.keys(state.ownedTabs), includeKeepOpen: msg.includeKept === true }));
       }
       sendResponse(results);
+      return;
+    }
+    if (msg?.type === 'popup:close_tab' && typeof msg.tabId === 'number') {
+      const rec = state.ownedTabs[msg.tabId];
+      sendResponse(rec ? await closeTabs({ clientId: rec.clientId, tabIds: [msg.tabId] }) : { missing: [msg.tabId] });
       return;
     }
     if (msg?.type === 'popup:keep' && typeof msg.tabId === 'number') {

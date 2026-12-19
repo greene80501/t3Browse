@@ -658,7 +658,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     const result = borrowed
       ? await this.call<{ released: number[]; missing?: number[] }>('tabs.release', { clientId, tabIds, idle: this.clients.get(clientId)?.disconnectedAt === undefined })
       : await this.call<{ closedOwned: number[]; kept?: number[]; missing?: number[] }>(
-          'tabs.finishTask', { clientId, tabIds, includeKeepOpen: false },
+          'tabs.finishTask', { clientId, tabIds, includeKeepOpen: false, automatic: true },
         );
     // Missing acknowledgements, explicit failures and transport errors stay pending for retry.
     const completed = 'released' in result ? result.released : result.closedOwned;

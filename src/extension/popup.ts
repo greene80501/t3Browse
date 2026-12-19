@@ -48,6 +48,7 @@ interface PopupStatus {
   lastAction?: LastActionItem | null;
   actionLog?: LastActionItem[];
   ownedTabIds: number[];
+  ownedDetails?: { tabId: number; title?: string; failed: boolean }[];
   borrowedTabIds: number[];
   attachedTabIds: number[];
   taskGroups: TaskGroupItem[];
@@ -228,10 +229,12 @@ function renderSessions(status: PopupStatus): void {
     `);
     for (const id of g.tabIds) {
       const kept = g.keptIds?.includes(id);
+      const detail = status.ownedDetails?.find(t => t.tabId === id);
       rows.push(`<div class="row" data-focus-tab="${id}">
-        <span class="row-title">Tab #${id}</span>
-        <span class="row-meta">${kept ? 'Kept' : 'Temporary'}</span>
-        ${kept ? '' : `<button class="btn" data-keep-tab="${id}">Keep</button>`}
+        <span class="row-title" title="Tab #${id}">${escapeHtml(detail?.title || `Tab #${id}`)}</span>
+        <span class="row-meta">${detail?.failed ? 'Close failed' : kept ? 'Kept' : 'Temporary'}</span>
+        ${kept ? '' : `<button class="btn xs" data-keep-tab="${id}">Keep</button>`}
+        <button class="row-btn danger" data-close-tab="${id}" title="Close tab #${id}">${ICON_X}</button>
       </div>`);
     }
   }
@@ -392,6 +395,12 @@ sessionsBody.addEventListener('click', async (e) => {
   if (!target) return;
 
   const clientId = target.closest('[data-client]')?.getAttribute('data-client');
+  const closeId = target.getAttribute('data-close-tab');
+  if (closeId) {
+    await chrome.runtime.sendMessage({ type: 'popup:close_tab', tabId: Number(closeId) });
+    await refresh();
+    return;
+  }
   const keepId = target.getAttribute('data-keep-tab');
   if (keepId) {
     await chrome.runtime.sendMessage({ type: 'popup:keep', tabId: Number(keepId) });
