@@ -35,6 +35,7 @@ interface OwnedTabRecord {
   reading?: boolean;
   grouping?: 'auto' | 'always' | 'never';
   keepGroup?: boolean;
+  joinKeptBatch?: boolean;
   closeFailures?: number;
   clientId: string;
   task: string;
@@ -767,16 +768,18 @@ async function placeOwnedTabInTaskGroup(
   await withGroupLock(key, async () => {
     const current = state.ownedTabs[tabId];
     if (!current || current.grouping === 'never') return;
+    const tracked = state.taskGroups[key];
     const winTabs = await chrome.tabs.query({ windowId });
     const peers = winTabs.filter(t => {
       const rec = state.ownedTabs[t.id!];
       return rec && rec.task === task && rec.clientId === clientId && rec.grouping !== 'never' &&
-        (!rec.keepOpen || rec.keepGroup || t.id === tabId) && !t.pinned;
+        !t.pinned && (!rec.keepOpen || t.id === tabId ||
+          (tracked && t.groupId === tracked.groupId) ||
+          (current.joinKeptBatch && rec.joinKeptBatch && !t.active));
     });
     if (peers.length < 2 && current.grouping !== 'always' && !current.keepGroup) return;
     const chosenColor = color ?? state.taskGroups[key]?.color ?? pickTaskColor(task);
 
-    const tracked = state.taskGroups[key];
     const existing = tracked && await chrome.tabGroups.get(tracked.groupId).catch(() => undefined);
     const free = peers.filter(t => t.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE).map(t => t.id!);
     if (!free.length) return;
@@ -981,6 +984,7 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
     grouping: params.grouping === 'never' ? 'never'
       : params.grouping === 'always' || color || collapsed ? 'always' : 'auto',
     keepOpen,
+    joinKeptBatch: keepOpen,
     createdAt: now,
     lastUsedAt: now,
   };
@@ -1059,7 +1063,8 @@ async function preserveOnTakeover(tabId: number): Promise<void> {
   if (requestedFocus.has(tabId)) return;
   await loadState();
   const rec = state.ownedTabs[tabId];
-  if (!rec || rec.keepOpen) return;
+  if (!rec || (rec.keepOpen && !rec.joinKeptBatch)) return;
+  rec.joinKeptBatch = false;
   rec.keepOpen = true;
   rec.reading = false;
   await saveState();
@@ -1244,7 +1249,11 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
     }
   }
 
-  for (const id of kept) await detachDebugger(id);
+  for (const id of kept) {
+    const rec = state.ownedTabs[id];
+    if (rec) rec.joinKeptBatch = false;
+    await detachDebugger(id);
+  }
   const closedOwned: number[] = [];
   for (const tabId of ownedToClose) {
     if (params.automatic && (state.ownedTabs[tabId]?.closeFailures ?? 0) >= 3) {

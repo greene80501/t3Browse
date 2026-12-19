@@ -246,3 +246,30 @@ test('reading navigation waits for the correct top-level document and releases a
   await assert.rejects(f.runNavigationAndWait(1, async () => { throw Error('navigation failed'); }, 1000, true), /navigation failed/);
   for (const e of [dom, f.chrome.tabs.onUpdated, f.chrome.tabs.onRemoved]) assert.equal(e.callbacks.size, 0);
 });
+
+test('tabs opened kept share one group without moving finished or selected results', async () => {
+  for (const grouping of ['always', 'auto']) {
+    const f = fixture();
+    const args = { clientId: 'one', task: 'Search' };
+    const key = JSON.stringify(['one', 'Search']);
+    const first = f.state.ownedTabs[1];
+    Object.assign(first, { keepOpen: true, joinKeptBatch: true, grouping });
+    if (grouping === 'always') {
+      f.state.taskGroups[key] = { groupId: 33, windowId: 1 };
+      f.chrome.tabGroups.get = async () => ({ id: 33, windowId: 1 });
+    } else f.tabs.get(1).groupId = -1;
+    for (const id of [3,4,5]) {
+      f.tabs.set(id, { id, groupId: -1, windowId: 1 });
+      f.state.ownedTabs[id] = { ...first };
+    }
+    await f.finishTask({ ...args, tabIds: [4] });
+    await f.preserveOnTakeover(5);
+    const calls = [];
+    f.chrome.tabs.group = async opts => { calls.push(opts); return 88; };
+    f.chrome.tabGroups.update = async () => {};
+    await f.placeOwnedTabInTaskGroup(3, 1, 'Search', 'one');
+    assert.deepEqual(calls, [grouping === 'always'
+      ? { tabIds: [3], groupId: 33 }
+      : { tabIds: [1, 3], createProperties: { windowId: 1 } }]);
+  }
+});
