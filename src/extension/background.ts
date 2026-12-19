@@ -938,7 +938,12 @@ async function attachUserTab(params: Record<string, unknown>): Promise<ChromeTab
   }
 
   if (params.focus === true) {
-    await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+    requestedFocus.add(tabId);
+    try {
+      await chrome.tabs.update(tabId, { active: true });
+    } finally {
+      requestedFocus.delete(tabId);
+    }
   }
 
   if (params.attach === true) {
@@ -948,6 +953,19 @@ async function attachUserTab(params: Record<string, unknown>): Promise<ChromeTab
   await updateBadge();
   const [freshTab, groupMap] = await Promise.all([chrome.tabs.get(tabId), getGroupMap()]);
   return toTabInfo(freshTab, groupMap);
+}
+
+// A manual switch to an agent tab or a pin transfers control to the user.
+const requestedFocus = new Set<number>();
+
+async function preserveOnTakeover(tabId: number): Promise<void> {
+  if (requestedFocus.has(tabId)) return;
+  await loadState();
+  const rec = state.ownedTabs[tabId];
+  if (!rec || rec.keepOpen) return;
+  rec.keepOpen = true;
+  rec.reading = false;
+  await saveState();
 }
 
 async function safelyRemoveOwnedTab(tabId: number, includeKeepOpen: boolean): Promise<'closed' | 'missing' | 'failed' | 'kept'> {
@@ -1728,6 +1746,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // Auto-detach debugger immediately if any attached/borrowed tab navigates or redirects onto a Protected Domain
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.pinned === true) void preserveOnTakeover(tabId);
   const nextUrl = changeInfo.url ?? tab.url;
   if (!nextUrl || safety.protectedDomains.length === 0) return;
   if (!attachedTabs.has(tabId) && !state.borrowedTabs[String(tabId)]) return;
@@ -1990,7 +2009,8 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 // Opportunistically wake & reconnect on normal browser activity if disconnected
-chrome.tabs.onActivated.addListener(() => {
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  void preserveOnTakeover(tabId);
   wakeAndConnectPrimary();
 });
 

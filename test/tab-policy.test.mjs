@@ -11,7 +11,7 @@ function fixture() {
   const code = buildSync({
     stdin: { contents: source + `
       stateLoaded = true;
-      module.exports = { state, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
+      module.exports = { state, preserveOnTakeover, placeOwnedTabInTaskGroup, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
     `, loader: 'ts', resolveDir: 'src/extension' },
     write: false, bundle: true, platform: 'node', format: 'cjs',
   }).outputFiles[0].text;
@@ -159,4 +159,14 @@ test('explicit group retention preserves the last group, individual retention un
     await f.finishTask(args);
     assert.equal(f.tabs.get(1).groupId, wholeGroup ? 33 : -1);
   }
+});
+
+test('manual takeover protects a reading tab from reuse and idle cleanup', async () => {
+  const f = fixture();
+  f.state.ownedTabs[1].reading = true;
+  await f.preserveOnTakeover(1);
+  assert.equal(f.state.ownedTabs[1].reading, false);
+  const args = { clientId: 'one', tabIds: [1] };
+  assert.deepEqual((await f.finishTask(args)).kept, [1]);
+  assert.deepEqual((await f.closeTabs(args)).closed, [1]);
 });
