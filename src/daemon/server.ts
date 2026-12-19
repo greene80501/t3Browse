@@ -754,16 +754,16 @@ export class T3BrowseDaemon implements ExtensionBridge {
               tabId: candidate.tabId, clientId: client.clientId, task, url,
             }))
           : await this.call<ChromeTabInfo>('tabs.open', {
-          reading,
-          grouping: input.grouping,
-          clientId: client.clientId,
-          url,
-          task,
-          color: input.color,
-          focus: input.focus ?? false,
-          collapsed: input.collapsed ?? false,
-          keepOpen: input.keepOpen ?? false,
-        });
+              reading,
+              grouping: input.grouping,
+              clientId: client.clientId,
+              url,
+              task,
+              color: input.color,
+              focus: input.focus ?? false,
+              collapsed: input.collapsed ?? false,
+              keepOpen: input.keepOpen ?? false,
+            });
         if (candidate) {
           this.engine.clearTabState(info.tabId);
           this.tabStateStore.delete(info.tabId);
@@ -918,9 +918,8 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
       case 'finish': {
         const task = input.task?.trim();
-        const tabIds = !task
-          ? [...client.ownedTabIds, ...client.borrowedTabIds]
-          : undefined;
+        const tabIds = input.tabId !== undefined ? [input.tabId]
+          : task ? undefined : [...client.ownedTabIds, ...client.borrowedTabIds];
         const res = await this.call<{ closedOwned: number[]; detachedBorrowed: number[]; kept?: number[]; failed?: number[]; missing?: number[] }>('tabs.finishTask', {
           clientId: client.clientId,
           task,
@@ -939,7 +938,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
           this.tabTouchTimes.delete(id);
           if (client.currentTabId === id) client.currentTabId = undefined;
         }
-        if (task) client.tasks.delete(task);
+        if (task && !tabIds && !res.failed?.length) client.tasks.delete(task);
         const parts: string[] = [];
         if (res.closedOwned.length > 0) parts.push(`closed ${res.closedOwned.length} owned tab(s)`);
         if (res.kept?.length) parts.push(`kept #${res.kept.join(', #')}`);

@@ -31,6 +31,9 @@ export interface SandboxTabsApi {
     view?: TabsToolInput['view'];
     maxChars?: number;
   }): Promise<ToolResult>;
+  read(opts: { url: string; task: string; view?: TabsToolInput['view']; maxChars?: number }): Promise<ToolResult>;
+  keepTask(task: string): Promise<ToolResult>;
+  closeTask(task: string): Promise<ToolResult>;
   keep(tabId?: number): Promise<ToolResult>;
   close(tabId?: number): Promise<ToolResult>;
   release(tabId?: number): Promise<ToolResult>;
@@ -297,6 +300,22 @@ export async function executeRunScript(
       }
       return res;
     },
+    read: async (opts) => {
+      // Parallel reference reads do not share page.tabId or persist a tab after extraction.
+      const opened = await ctx.handleTabs({ action: 'open', task: opts.task, url: opts.url, clientId: ctx.clientId });
+      const id = opened.tabId;
+      if (id === undefined) throw Error('No tab returned for reference read');
+      try {
+        ctx.holdTab(id);
+        const mode = opts.view === 'interactive' ? 'snapshot' : opts.view === 'none' ? 'outline' : opts.view;
+        return await ctx.engine.view(id, { mode: mode ?? 'outline', maxChars: opts.maxChars, interactiveOnly: opts.view === 'interactive' });
+      } finally {
+        const done = await ctx.handleTabs({ action: 'finish', task: opts.task, tabId: id, clientId: ctx.clientId });
+        if ((done.data as { failed?: number[] })?.failed?.length) throw Error(done.text);
+      }
+    },
+    keepTask: (task) => ctx.handleTabs({ action: 'keep', task, clientId: ctx.clientId }),
+    closeTask: (task) => ctx.handleTabs({ action: 'close', task, clientId: ctx.clientId }),
     keep: (tabId) => ctx.handleTabs({ action: 'keep', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
     close: (tabId) => ctx.handleTabs({ action: 'close', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
     release: (tabId) => ctx.handleTabs({ action: 'release', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),

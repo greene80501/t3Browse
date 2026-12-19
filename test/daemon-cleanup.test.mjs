@@ -195,3 +195,20 @@ test('direct tab IDs cannot bypass task ownership', async () => {
   await assert.rejects(daemon.handleView({ tabId: 1, clientId: 'a' }), /another task/);
   await assert.rejects(daemon.handleRun({ tabId: 1, clientId: 'a', code: 'return page.outline()' }), /another task/);
 });
+
+test('parallel one-off reads finish only their own temporary IDs', async () => {
+  const { daemon } = fixture([]);
+  const closed = [];
+  let id = 5;
+  daemon.call = async (method, args) => {
+    if (method === 'tabs.open') return { tabId: ++id, status: 'complete', url: args.url };
+    assert.equal(method, 'tabs.finishTask');
+    assert.equal(args.includeKeepOpen, false);
+    assert.equal(args.tabIds.length, 1);
+    closed.push(args.tabIds[0]);
+    return { closedOwned: args.tabIds, detachedBorrowed: [] };
+  };
+  daemon.engine.view = async tabId => ({ text: 'read ' + tabId });
+  await daemon.handleRun({ code: `return Promise.all([1,2].map(i => tabs.read({task: 'Trial', url: 'https://example.com/' + i})))` });
+  assert.deepEqual(closed.sort(), [6, 7]);
+});
