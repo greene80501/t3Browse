@@ -271,3 +271,21 @@ test('use with openIfMissing cleans up its fallback tab when a run fails', async
   ` }), /lookup failed/);
   assert.deepEqual(requests.map(r => [r.method, r.tabIds, r.includeKeepOpen]), [['tabs.finishTask', [54], false]]);
 });
+
+test('scripts clear stale selections on cleanup and preserve kept and unrelated IDs', async () => {
+  const { daemon } = fixture([]);
+  daemon.call = async method => {
+    if (method === 'tabs.close') return { closed: [8], detached: [] };
+    if (method === 'tabs.release') return { released: [8] };
+    return { closedOwned: [8], detachedBorrowed: [9], kept: [10] };
+  };
+  for (const action of ['close()', 'release()', 'finish("Trial")', 'closeTask("Trial")']) {
+    const result = await daemon.handleRun({ tabId: 8, code: 'await tabs.' + action + '; return page.tabId ?? "gone"' });
+    assert.equal(result.text, 'gone');
+    assert.equal(result.tabId, undefined);
+  }
+  for (const tabId of [10, 11]) {
+    const kept = await daemon.handleRun({ tabId, code: 'await tabs.finish("Trial"); return page.tabId' });
+    assert.equal(kept.tabId, tabId);
+  }
+});

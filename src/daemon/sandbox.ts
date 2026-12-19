@@ -274,6 +274,17 @@ export async function executeRunScript(
     },
   };
 
+  const cleanup = async (input: TabsToolInput) => {
+    const result = await ctx.handleTabs({ ...input, clientId: ctx.clientId });
+    const ids = result.data as Record<string, number[]> | undefined;
+    const id = activeTabId;
+    if (id !== undefined && ['closed', 'detached', 'released', 'closedOwned', 'detachedBorrowed', 'missing']
+      .some(key => ids?.[key]?.includes(id))) {
+      activeTabId = undefined;
+    }
+    return result;
+  };
+
   const tabs: SandboxTabsApi = {
     list: (filter) => ctx.handleTabs({
       ...(typeof filter === 'string' ? { query: filter } : filter),
@@ -319,11 +330,11 @@ export async function executeRunScript(
       }
     },
     keepTask: (task) => ctx.handleTabs({ action: 'keep', task, clientId: ctx.clientId }),
-    closeTask: (task) => ctx.handleTabs({ action: 'close', task, clientId: ctx.clientId }),
+    closeTask: (task) => cleanup({ action: 'close', task }),
     keep: (tabId) => ctx.handleTabs({ action: 'keep', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
-    close: (tabId) => ctx.handleTabs({ action: 'close', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
-    release: (tabId) => ctx.handleTabs({ action: 'release', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
-    finish: (task, keepTabIds) => ctx.handleTabs({ action: 'finish', task, keepTabIds, clientId: ctx.clientId }),
+    close: (tabId) => cleanup({ action: 'close', tabId: tabId ?? activeTabId }),
+    release: (tabId) => cleanup({ action: 'release', tabId: tabId ?? activeTabId }),
+    finish: (task, keepTabIds) => cleanup({ action: 'finish', task, keepTabIds }),
     group: (opts) => ctx.handleTabs({ action: 'group', ...opts, clientId: ctx.clientId }),
   };
 
@@ -372,7 +383,7 @@ export async function executeRunScript(
   if (activeTabId !== undefined) parts.push(`[tab #${activeTabId}]`);
   if (logs.length > 0) parts.push(logs.join('\n'));
   if (result !== undefined) parts.push(formatVal(result));
-  if (parts.length <= 1 && !lastImage) parts.push('(completed)');
+  if (result === undefined && !logs.length && !lastImage) parts.push('(completed)');
 
   const text = parts.join('\n');
   return {
