@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { T3BrowseDaemon } from '../dist/lib.mjs';
+
+function tab(tabId, clientId, ownership = 'owned', keepOpen = false) {
+  return { tabId, clientId, ownership, keepOpen, task: 'Research', lastUsedAt: Date.now() - 60_000 };
+}
+
+function fixture(tabs, options = {}) {
+  const daemon = new T3BrowseDaemon({
+    token: 'test', writeStateFile: false, ownedIdleTtlMs: 10_000, borrowedIdleDetachMs: 5000,
+    ...options,
+  });
+  const requests = [];
+  daemon.isConnected = () => true;
+  daemon.call = async (method, args) => {
+    if (method === 'tabs.list') return tabs;
+    requests.push({ method, ...args });
+    if (method === 'tabs.release') return { released: args.tabIds };
+    if (method === 'tabs.finishTask') return { closedOwned: args.tabIds, detachedBorrowed: [] };
+    throw new Error('Unexpected command ' + method);
+  };
+  daemon.needsReconcile = true;
+  return { daemon, requests };
+}
+
+test('on reconnect, only expired tab IDs with a known owner are cleaned up, grouped by client', async () => {
+  const { daemon, requests } = fixture([
+    tab(1, 'a'), tab(2, 'b'), tab(3, 'a', 'borrowed'), tab(4, 'a', 'owned', true),
+    tab(5, undefined), tab(6, 'a', 'user'), { ...tab(7, 'a'), lastUsedAt: Date.now() },
+  ]);
+  await daemon.runSweep();
+  assert.deepEqual(requests, [
+    { method: 'tabs.finishTask', clientId: 'a', tabIds: [1], includeKeepOpen: false },
+    { method: 'tabs.release', clientId: 'a', tabIds: [3], idle: true },
+    { method: 'tabs.finishTask', clientId: 'b', tabIds: [2], includeKeepOpen: false },
+  ]);
+  assert.deepEqual([...daemon.tabTouchTimes.keys()], [4, 7]);
+  assert.equal(daemon.clients.get('a').borrowedTabIds.size, 0);
+});
+
+test('idle cleanup retries transport errors and partial failures without repeating successes', async () => {
+  const { daemon, requests } = fixture([tab(1, 'a'), tab(2, 'a'), tab(3, 'a'), tab(4, 'a')]);
+  const call = daemon.call;
+  let attempt = 0;
+  daemon.call = async (method, args) => {
+    const result = await call(method, args);
+    if (method !== 'tabs.finishTask') return result;
+    if (++attempt === 1) throw new Error('socket closed');
+    if (attempt === 2) return { closedOwned: [1], failed: [2], missing: [3], kept: [4] };
+    return result;
+  };
+  for (let i = 0; i < 4; i++) await daemon.runSweep();
+  assert.deepEqual(requests.map(r => r.tabIds), [[1, 2, 3, 4], [1, 2, 3, 4], [2]]);
+  assert.equal(daemon.tabTouchTimes.get(4).keepOpen, true);
+});
+
+test('an offline disconnect survives reconnect even when idle expiry is disabled', async () => {
+  const { daemon, requests } = fixture([tab(1, 'a'), tab(2, 'a', 'owned', true)], {
+    ownedIdleTtlMs: 0, clientExitGraceMs: 0,
+  });
+  await daemon.reconcileTabs();
+  daemon.isConnected = () => false;
+  daemon.handleClientDisconnect('a');
+  assert.equal(requests.length, 0);
+  daemon.isConnected = () => true;
+  daemon.needsReconcile = true;
+  await daemon.runSweep();
+  assert.deepEqual(requests.map(r => r.tabIds), [[1]]);
+  await daemon.stop();
+});

@@ -55,6 +55,14 @@ interface ClientSession {
   tasks: Set<string>;
   lastSeenAt: number;
   disconnectTimer?: ReturnType<typeof setTimeout>;
+  disconnectedAt?: number;
+}
+
+interface TrackedTab {
+  clientId: string;
+  ownership: 'owned' | 'borrowed';
+  lastUsedAt: number;
+  keepOpen?: boolean;
 }
 
 export interface DaemonOptions {
@@ -96,7 +104,10 @@ export class T3BrowseDaemon implements ExtensionBridge {
   private readonly pendingCalls = new Map<string, PendingExtCall>();
   private readonly clients = new Map<string, ClientSession>();
   private readonly tabStateStore = new Map<number, Record<string, unknown>>();
-  private readonly tabTouchTimes = new Map<number, { ownership: 'owned' | 'borrowed'; lastUsedAt: number; keepOpen?: boolean }>();
+  private readonly tabTouchTimes = new Map<number, TrackedTab>();
+  private readonly activeOperations = new Map<number, number>();
+  private sweeping = false;
+  private needsReconcile = false;
 
   public readonly engine: BrowserEngine;
   public port = 0;
@@ -292,6 +303,8 @@ export class T3BrowseDaemon implements ExtensionBridge {
         };
 
         this.sendToExtension({ type: 'hello_ack', daemonVersion: APP_VERSION, port: this.port });
+        this.needsReconcile = true;
+        void this.runSweep();
 
         // Wake any calls waiting for extension to connect
         const waiters = this.extWaiters.splice(0);
@@ -367,11 +380,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
     if (event === 'tab.adopted' && tabId !== undefined) {
       const sourceTabId = typeof payload.sourceTabId === 'number' ? payload.sourceTabId : undefined;
-      this.tabTouchTimes.set(tabId, { ownership: 'owned', lastUsedAt: Date.now() });
+
       if (sourceTabId !== undefined) {
         for (const c of this.clients.values()) {
           if (c.ownedTabIds.has(sourceTabId)) {
             c.ownedTabIds.add(tabId);
+            this.touchTab(tabId, 'owned', false, c.clientId);
           }
         }
       }
@@ -455,46 +469,75 @@ export class T3BrowseDaemon implements ExtensionBridge {
       clearTimeout(session.disconnectTimer);
       session.disconnectTimer = undefined;
     }
+    session.disconnectedAt = undefined;
     session.lastSeenAt = Date.now();
     this.lastActivityAt = Date.now();
     return session;
   }
 
-  private touchTab(tabId: number, ownership?: 'owned' | 'borrowed', keepOpen?: boolean): void {
+  private touchTab(tabId: number, ownership?: TrackedTab['ownership'], keepOpen?: boolean, clientId?: string): void {
     const prev = this.tabTouchTimes.get(tabId);
+    this.lastActivityAt = Date.now();
+    // A read by ID alone does not give this client ownership of an arbitrary Chrome tab.
+    if (!prev && (!clientId || !ownership)) return;
     this.tabTouchTimes.set(tabId, {
-      ownership: ownership ?? prev?.ownership ?? 'borrowed',
-      lastUsedAt: Date.now(),
+      clientId: clientId ?? prev!.clientId,
+      ownership: ownership ?? prev!.ownership,
+      lastUsedAt: this.lastActivityAt,
       keepOpen: keepOpen ?? prev?.keepOpen,
     });
-    this.lastActivityAt = Date.now();
+  }
+
+  private forgetTrackedTab(id: number, meta: TrackedTab): void {
+    if (this.tabTouchTimes.get(id) !== meta) return;
+    this.tabTouchTimes.delete(id);
+    const session = this.clients.get(meta.clientId);
+    session?.ownedTabIds.delete(id);
+    session?.borrowedTabIds.delete(id);
+    if (session?.currentTabId === id) session.currentTabId = undefined;
+  }
+
+  // Only recover ownership explicitly recorded by the extension, never by URL or group title.
+  private async reconcileTabs(): Promise<void> {
+    const socket = this.extSocket;
+    const before = new Map(this.tabTouchTimes);
+    const tabs = await this.call<(ChromeTabInfo & { clientId?: string })[]>('tabs.list');
+    if (socket !== this.extSocket || !Array.isArray(tabs)) return;
+    this.needsReconcile = false;
+    for (const tab of tabs) {
+      const { tabId, clientId, ownership } = tab;
+      const previous = before.get(tabId);
+      before.delete(tabId);
+      // Ignore stale snapshots if this tab changed while the request was outstanding.
+      if (this.tabTouchTimes.get(tabId) !== previous) continue;
+      if (ownership === 'user' || !clientId) {
+        if (previous) this.forgetTrackedTab(tabId, previous);
+        continue;
+      }
+      if (previous && (previous.clientId !== clientId || previous.ownership !== ownership)) {
+        this.forgetTrackedTab(tabId, previous);
+      }
+      const session = this.clients.get(clientId) ?? this.getClient(clientId);
+      const ids = ownership === 'owned' ? session.ownedTabIds : session.borrowedTabIds;
+      ids.add(tabId);
+      this.tabTouchTimes.set(tabId, {
+        clientId, ownership, keepOpen: tab.keepOpen,
+        lastUsedAt: Math.max(previous?.lastUsedAt ?? 0, tab.lastUsedAt ?? Date.now()),
+      });
+    }
+    for (const [id, meta] of before) this.forgetTrackedTab(id, meta);
   }
 
   public handleClientDisconnect(clientId: string): void {
     const session = this.clients.get(clientId);
-    if (!session) return;
-
-    // Immediately detach borrowed user tabs (leaving them completely open!)
-    const borrowed = Array.from(session.borrowedTabIds);
-    if (borrowed.length > 0 && this.isConnected()) {
-      void this.call('tabs.release', { clientId, tabIds: borrowed }).catch(() => undefined);
-    }
-    session.borrowedTabIds.clear();
-
-    // Close agent-owned tabs after short grace period unless marked keepOpen
-    const owned = Array.from(session.ownedTabIds);
-    if (owned.length === 0) {
-      this.clients.delete(clientId);
-      return;
-    }
-
+    if (!session || session.disconnectedAt !== undefined) return;
+    session.disconnectedAt = Date.now();
     session.disconnectTimer = setTimeout(() => {
-      const toClose = owned.filter((id) => !this.tabTouchTimes.get(id)?.keepOpen);
-      if (toClose.length > 0 && this.isConnected()) {
-        void this.call('tabs.finishTask', { clientId, tabIds: toClose, includeKeepOpen: false }).catch(() => undefined);
-      }
-      this.clients.delete(clientId);
+      session.disconnectTimer = undefined;
+      void this.runSweep();
     }, this.clientExitGraceMs);
+    session.disconnectTimer.unref();
+    void this.runSweep();
   }
 
   private startSweeper(): void {
@@ -510,62 +553,84 @@ export class T3BrowseDaemon implements ExtensionBridge {
   }
 
   private async runSweep(): Promise<void> {
-    if (!this.isConnected()) {
-      if (this.daemonIdleShutdownMs > 0 && Date.now() - this.lastActivityAt > this.daemonIdleShutdownMs) {
-        void this.stop();
+    if (this.sweeping || this.closing) return;
+    this.sweeping = true;
+    try {
+      if (!this.isConnected()) {
+        if (this.daemonIdleShutdownMs > 0 && Date.now() - this.lastActivityAt > this.daemonIdleShutdownMs) {
+          void this.stop();
+        }
+        return;
       }
-      return;
+      if (this.needsReconcile) await this.reconcileTabs().catch(() => undefined);
+
+      if (this.cdpIdleDetachMs > 0) {
+        for (const id of this.engine.getIdleCdpTabs(this.cdpIdleDetachMs, Date.now())) {
+          if (this.activeOperations.has(id) || !this.isConnected()) continue;
+          try {
+            await this.call('debugger.detach', { tabId: id });
+            this.engine.onTabDetached(id);
+          } catch { /* Retry after the next idle check. */ }
+        }
+      }
+      if (this.needsReconcile || !this.isConnected()) return;
+      const now = Date.now();
+      const pending = new Map<string, { owned: number[]; borrowed: number[] }>();
+      for (const [id, meta] of this.tabTouchTimes) {
+        if (this.activeOperations.has(id) || meta.keepOpen) continue;
+        const exit = this.clients.get(meta.clientId)?.disconnectedAt;
+        const borrowed = meta.ownership === 'borrowed';
+        const ttl = borrowed ? this.borrowedIdleDetachMs : this.ownedIdleTtlMs;
+        if (exit === undefined) {
+          if (ttl <= 0 || now - meta.lastUsedAt <= ttl || this.engine.hasPersistentCdpHold(id)) continue;
+        } else if (!borrowed && now - exit < this.clientExitGraceMs) continue;
+        let batch = pending.get(meta.clientId);
+        if (!batch) pending.set(meta.clientId, batch = { owned: [], borrowed: [] });
+        batch[meta.ownership].push(id);
+      }
+      // Dispatch all batches before yielding. Never broaden an empty set into a task-wide cleanup.
+      const requests: Promise<void>[] = [];
+      for (const [clientId, batch] of pending) {
+        if (batch.owned.length) requests.push(this.cleanIdleTabs(clientId, batch.owned, false));
+        if (batch.borrowed.length) requests.push(this.cleanIdleTabs(clientId, batch.borrowed, true));
+      }
+      await Promise.allSettled(requests);
+      for (const [id, session] of this.clients) {
+        if (session.disconnectedAt === undefined || session.disconnectTimer) continue;
+        const pendingOwned = [...session.ownedTabIds].some((tabId) => !this.tabTouchTimes.get(tabId)?.keepOpen);
+        if (!pendingOwned && !session.borrowedTabIds.size) this.clients.delete(id);
+      }
+      if (this.daemonIdleShutdownMs > 0 && !this.tabTouchTimes.size &&
+          now - this.lastActivityAt > this.daemonIdleShutdownMs) void this.stop();
+    } finally {
+      this.sweeping = false;
     }
+  }
 
-    const now = Date.now();
-    const cdpToDetach = new Set<number>();
-    const borrowedToRelease: number[] = [];
-    const ownedToClose: number[] = [];
-
-    // Fast CDP auto-detach (5s default): clears Chrome's debugging bar right after CDP-only ops
-    // whenever console/network capture, device emulation, or a JS dialog isn't actively holding it.
-    if (this.cdpIdleDetachMs > 0) {
-      for (const tabId of this.engine.getIdleCdpTabs(this.cdpIdleDetachMs, now)) {
-        cdpToDetach.add(tabId);
+  private async cleanIdleTabs(clientId: string, tabIds: number[], borrowed: boolean): Promise<void> {
+    const snapshot = new Map(tabIds.map((id) => [id, this.tabTouchTimes.get(id)!]));
+    const result = borrowed
+      ? await this.call<{ released: number[]; missing?: number[] }>('tabs.release', { clientId, tabIds, idle: true })
+      : await this.call<{ closedOwned: number[]; kept?: number[]; missing?: number[] }>(
+          'tabs.finishTask', { clientId, tabIds, includeKeepOpen: false },
+        );
+    // Missing acknowledgements, explicit failures and transport errors stay pending for retry.
+    const completed = 'released' in result ? result.released : result.closedOwned;
+    for (const id of [...completed, ...(result.missing ?? [])]) {
+      const meta = snapshot.get(id);
+      if (!meta) continue;
+      this.forgetTrackedTab(id, meta);
+      if (borrowed) this.engine.onTabDetached(id);
+      else {
+        this.engine.clearTabState(id);
+        this.tabStateStore.delete(id);
       }
     }
-
-    for (const [tabId, meta] of this.tabTouchTimes.entries()) {
-      const idle = now - meta.lastUsedAt;
-      if (
-        meta.ownership === 'borrowed' &&
-        this.borrowedIdleDetachMs > 0 &&
-        idle > this.borrowedIdleDetachMs &&
-        !this.engine.hasPersistentCdpHold(tabId)
-      ) {
-        borrowedToRelease.push(tabId);
-        cdpToDetach.add(tabId);
-      } else if (meta.ownership === 'owned' && !meta.keepOpen && this.ownedIdleTtlMs > 0 && idle > this.ownedIdleTtlMs) {
-        ownedToClose.push(tabId);
+    if ('kept' in result) {
+      for (const id of result.kept ?? []) {
+        const meta = snapshot.get(id);
+        if (meta && this.tabTouchTimes.get(id) === meta) meta.keepOpen = true;
       }
-    }
-
-    for (const id of cdpToDetach) {
-      await this.call('debugger.detach', { tabId: id }).catch(() => undefined);
-      this.engine.onTabDetached(id);
-    }
-    for (const id of borrowedToRelease) {
-      this.tabTouchTimes.delete(id);
-    }
-
-    if (ownedToClose.length > 0) {
-      await Promise.all([...this.clients.values()].map(c => this.call('tabs.finishTask', { clientId: c.clientId, tabIds: ownedToClose.filter(id => c.ownedTabIds.has(id)) }))).catch(() => undefined);
-      for (const id of ownedToClose) {
-        this.tabTouchTimes.delete(id);
-      }
-    }
-
-    if (
-      this.daemonIdleShutdownMs > 0 &&
-      this.tabTouchTimes.size === 0 &&
-      now - this.lastActivityAt > this.daemonIdleShutdownMs
-    ) {
-      void this.stop();
     }
   }
 
@@ -600,7 +665,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         client.currentTabId = info.tabId;
         client.ownedTabIds.add(info.tabId);
         client.tasks.add(task);
-        this.touchTab(info.tabId, 'owned', input.keepOpen ?? false);
+        this.touchTab(info.tabId, 'owned', input.keepOpen ?? false, client.clientId);
 
         if (url !== 'about:blank' && !(info.status === 'complete' && info.url && info.url !== 'about:blank')) {
           await this.engine.waitForLoadState(info.tabId, 'domcontentloaded', 3000, true).catch(() => undefined);
@@ -656,10 +721,10 @@ export class T3BrowseDaemon implements ExtensionBridge {
         client.currentTabId = attached.tabId;
         if (attached.ownership === 'owned') {
           client.ownedTabIds.add(attached.tabId);
-          this.touchTab(attached.tabId, 'owned', attached.keepOpen);
+          this.touchTab(attached.tabId, 'owned', attached.keepOpen, client.clientId);
         } else {
           client.borrowedTabIds.add(attached.tabId);
-          this.touchTab(attached.tabId, 'borrowed');
+          this.touchTab(attached.tabId, 'borrowed', false, client.clientId);
         }
 
         const groupNote = attached.groupTitle ? ` (kept in your group "${attached.groupTitle}")` : ' (kept in place, not regrouped)';
