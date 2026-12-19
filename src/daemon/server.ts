@@ -477,7 +477,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     // Immediately detach borrowed user tabs (leaving them completely open!)
     const borrowed = Array.from(session.borrowedTabIds);
     if (borrowed.length > 0 && this.isConnected()) {
-      void this.call('tabs.release', { tabIds: borrowed }).catch(() => undefined);
+      void this.call('tabs.release', { clientId, tabIds: borrowed }).catch(() => undefined);
     }
     session.borrowedTabIds.clear();
 
@@ -491,7 +491,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     session.disconnectTimer = setTimeout(() => {
       const toClose = owned.filter((id) => !this.tabTouchTimes.get(id)?.keepOpen);
       if (toClose.length > 0 && this.isConnected()) {
-        void this.call('tabs.finishTask', { tabIds: toClose, includeKeepOpen: false }).catch(() => undefined);
+        void this.call('tabs.finishTask', { clientId, tabIds: toClose, includeKeepOpen: false }).catch(() => undefined);
       }
       this.clients.delete(clientId);
     }, this.clientExitGraceMs);
@@ -554,7 +554,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
 
     if (ownedToClose.length > 0) {
-      await this.call('tabs.close', { tabIds: ownedToClose }).catch(() => undefined);
+      await Promise.all([...this.clients.values()].map(c => this.call('tabs.finishTask', { clientId: c.clientId, tabIds: ownedToClose.filter(id => c.ownedTabIds.has(id)) }))).catch(() => undefined);
       for (const id of ownedToClose) {
         this.tabTouchTimes.delete(id);
       }
@@ -589,6 +589,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         }
         const task = input.task?.trim() || 'Agent';
         const info = await this.call<ChromeTabInfo>('tabs.open', {
+          clientId: client.clientId,
           url,
           task,
           color: input.color,
@@ -646,6 +647,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         }
 
         const attached = await this.call<ChromeTabInfo>('tabs.attachUser', {
+          clientId: client.clientId,
           tabId: match.tab.tabId,
           task: input.task,
           focus: input.focus ?? false,
@@ -685,6 +687,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         const targetId = input.tabId ?? client.currentTabId;
         if (targetId === undefined) throw new Error('close requires tabId (no active tab selected)');
         const res = await this.call<{ closed: number[]; detached: number[]; failed?: number[]; missing?: number[] }>('tabs.close', {
+          clientId: client.clientId,
           tabIds: [targetId],
         });
         if (res.failed?.length) throw new Error(`Chrome did not close tab #${targetId}. It remains tracked for retry.`);
@@ -710,7 +713,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
             ? [client.currentTabId]
             : Array.from(client.borrowedTabIds);
         if (targetIds.length === 0) return { text: 'No borrowed tabs to release.' };
-        const res = await this.call<{ released: number[] }>('tabs.release', { tabIds: targetIds });
+        const res = await this.call<{ released: number[] }>('tabs.release', { clientId: client.clientId, tabIds: targetIds });
         for (const id of targetIds) {
           client.borrowedTabIds.delete(id);
           if (client.currentTabId === id) client.currentTabId = undefined;
@@ -725,6 +728,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
           ? [...client.ownedTabIds, ...client.borrowedTabIds]
           : undefined;
         const res = await this.call<{ closedOwned: number[]; detachedBorrowed: number[]; kept?: number[]; failed?: number[]; missing?: number[] }>('tabs.finishTask', {
+          clientId: client.clientId,
           task,
           tabIds,
           includeKeepOpen: false,
@@ -758,6 +762,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         const res = await this.call<{ groupId: number; title: string; color: string; collapsed: boolean }>(
           'tabs.groupUpdate',
           {
+            clientId: client.clientId,
             task,
             newTitle: input.newTitle,
             color: input.color,

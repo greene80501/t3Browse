@@ -70,3 +70,20 @@ test('force options never close user tabs', async () => {
   await f.closeTabs({ clientId: 'one', tabIds: [2], forceCloseUserTab: true });
   assert.ok(f.tabs.has(2));
 });
+
+test('same titles cannot cross session boundaries, including explicit IDs', async () => {
+  const f = fixture();
+  f.state.ownedTabs[2] = { clientId: 'two', task: 'Search' };
+  await assert.rejects(f.closeTabs({ clientId: 'one', tabIds: [2] }), /another/);
+  await assert.rejects(f.attachUserTab({ clientId: 'one', tabId: 2 }), /another/);
+  const r = await f.finishTask({ clientId: 'one', task: 'Search', tabIds: [2] });
+  assert.deepEqual(r.closedOwned, []);
+  assert.deepEqual((await f.finishTask({ clientId: 'one', task: 'Search' })).closedOwned, [1]);
+  assert.ok(f.tabs.has(2));
+});
+
+test('a matching user group title cannot be used to rename a group', async () => {
+  const f = fixture();
+  f.chrome.tabGroups.query = async () => [{ id: 33, title: 'Search' }];
+  await assert.rejects(f.updateTaskGroup({ clientId: 'one', task: 'Search', newTitle: 'Other' }), /No active/);
+});

@@ -22,7 +22,17 @@ import {
 // @ts-ignore runtime-config.js is emitted at build time
 import { RUNTIME_CONFIG } from './runtime-config.js';
 
+function taskKey(clientId: string, task: string): string {
+  return JSON.stringify([clientId, task]);
+}
+
+function owner(params: Record<string, unknown>): string {
+  if (typeof params.clientId !== 'string' || !params.clientId) throw Error('Missing task owner. Update the t3Browse daemon.');
+  return params.clientId;
+}
+
 interface OwnedTabRecord {
+  clientId: string;
   task: string;
   keepOpen: boolean;
   createdAt: number;
@@ -30,6 +40,7 @@ interface OwnedTabRecord {
 }
 
 interface BorrowedTabRecord {
+  clientId: string;
   task?: string;
   attachedAt: number;
   lastUsedAt: number;
@@ -620,6 +631,7 @@ function toTabInfo(tab: chrome.tabs.Tab, groupMap: Map<number, chrome.tabGroups.
     groupColor: group?.color as ChromeGroupColor | undefined,
     groupCollapsed: group?.collapsed,
     ownership,
+    clientId: owned?.clientId ?? borrowed?.clientId,
     task: owned?.task ?? borrowed?.task,
     keepOpen: owned?.keepOpen,
     attached: attachedTabs.has(tabId),
@@ -667,11 +679,13 @@ async function placeOwnedTabInTaskGroup(
   tabId: number,
   windowId: number,
   task: string,
+  clientId: string,
   color?: ChromeGroupColor,
   collapsed?: boolean,
 ): Promise<{ groupId: number; color: ChromeGroupColor }> {
+  const key = taskKey(clientId, task);
   // Lock-free fast path when this task's Chrome tab group already exists in the target window
-  const fastTracked = state.taskGroups[task];
+  const fastTracked = state.taskGroups[key];
   if (fastTracked && fastTracked.windowId === windowId) {
     try {
       await chrome.tabs.group({ tabIds: [tabId], groupId: fastTracked.groupId });
@@ -681,11 +695,11 @@ async function placeOwnedTabInTaskGroup(
     }
   }
 
-  return withGroupLock(task, async () => {
-    const chosenColor = color ?? state.taskGroups[task]?.color ?? pickTaskColor(task);
+  return withGroupLock(key, async () => {
+    const chosenColor = color ?? state.taskGroups[key]?.color ?? pickTaskColor(task);
 
     // 1. Check tracked groupId for this task
-    const tracked = state.taskGroups[task];
+    const tracked = state.taskGroups[key];
     if (tracked) {
       const existing = await chrome.tabGroups.get(tracked.groupId).catch(() => undefined);
       if (existing && existing.windowId === windowId) {
@@ -697,21 +711,7 @@ async function placeOwnedTabInTaskGroup(
       }
     }
 
-    // 2. Check if a group with this exact title already exists in the window
-    const existingByTitle = await chrome.tabGroups.query({ windowId, title: task }).catch(() => []);
-    if (existingByTitle[0]) {
-      const g = existingByTitle[0];
-      await chrome.tabs.group({ tabIds: [tabId], groupId: g.id });
-      state.taskGroups[task] = {
-        groupId: g.id,
-        color: (g.color as ChromeGroupColor) ?? chosenColor,
-        windowId,
-      };
-      await saveState();
-      return { groupId: g.id, color: (g.color as ChromeGroupColor) ?? chosenColor };
-    }
-
-    // 3. Create a brand new Chrome tab group named after what the agent is doing
+    // A matching title is not proof of ownership.
     const groupId = await chrome.tabs.group({
       tabIds: [tabId],
       createProperties: { windowId },
@@ -722,7 +722,7 @@ async function placeOwnedTabInTaskGroup(
       collapsed: collapsed ?? false,
     });
 
-    state.taskGroups[task] = { groupId, color: chosenColor, windowId };
+    state.taskGroups[key] = { groupId, color: chosenColor, windowId };
     await saveState();
     return { groupId, color: chosenColor };
   });
@@ -732,12 +732,10 @@ async function updateTaskGroup(params: Record<string, unknown>): Promise<Record<
   await loadState();
   const task = typeof params.task === 'string' && params.task.trim() ? params.task.trim() : undefined;
   if (!task) throw new Error('group update requires `task` name');
-  const tracked = state.taskGroups[task];
-  let groupId = tracked?.groupId;
-  if (groupId === undefined) {
-    const found = await chrome.tabGroups.query({ title: task }).catch(() => []);
-    groupId = found[0]?.id;
-  }
+  const clientId = owner(params);
+  const key = taskKey(clientId, task);
+  const tracked = state.taskGroups[key];
+  const groupId = tracked?.groupId;
   if (groupId === undefined) {
     throw new Error(`No active tab group found for task "${task}"`);
   }
@@ -748,19 +746,22 @@ async function updateTaskGroup(params: Record<string, unknown>): Promise<Record<
   if (typeof params.color === 'string') updateProps.color = params.color as ChromeGroupColor;
   if (typeof params.collapsed === 'boolean') updateProps.collapsed = params.collapsed;
 
+  if (newTitle && newTitle !== task && Object.values(state.ownedTabs).some(r => r.clientId === clientId && r.task === newTitle)) {
+    throw Error('This session already has a task with that name');
+  }
   const updated = await chrome.tabGroups.update(groupId, updateProps);
   if (!updated) throw new Error(`Failed to update tab group ${groupId}`);
 
   if (newTitle && newTitle !== task) {
-    const rec = state.taskGroups[task];
-    delete state.taskGroups[task];
-    state.taskGroups[newTitle] = {
+    const rec = state.taskGroups[key];
+    delete state.taskGroups[key];
+    state.taskGroups[taskKey(clientId, newTitle)] = {
       groupId: updated.id,
       color: (updated.color as ChromeGroupColor) ?? rec?.color ?? 'blue',
       windowId: updated.windowId,
     };
     for (const owned of Object.values(state.ownedTabs)) {
-      if (owned.task === task) owned.task = newTitle;
+      if (owned.clientId === clientId && owned.task === task) owned.task = newTitle;
     }
     await saveState();
   } else if (tracked) {
@@ -821,10 +822,12 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
   const collapsed = typeof params.collapsed === 'boolean' ? params.collapsed : false;
   const keepOpen = Boolean(params.keepOpen ?? false);
 
+  const clientId = owner(params);
+  const key = taskKey(clientId, task);
   // Prefer the window where this task already has a group
   const preferredWindowId = typeof params.windowId === 'number'
     ? params.windowId
-    : state.taskGroups[task]?.windowId;
+    : state.taskGroups[key]?.windowId;
   const windowId = await resolveTargetWindow(preferredWindowId);
 
   const created = await chrome.tabs.create({
@@ -842,6 +845,7 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
 
   state.ownedTabs[String(tabId)] = {
     task,
+    clientId,
     keepOpen,
     createdAt: now,
     lastUsedAt: now,
@@ -850,7 +854,7 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
   // Run state persistence, tab-group placement, and initial page load concurrently
   await Promise.all([
     saveState(),
-    placeOwnedTabInTaskGroup(tabId, actualWindowId, task, color, collapsed),
+    placeOwnedTabInTaskGroup(tabId, actualWindowId, task, clientId, color, collapsed),
     params.waitForLoad !== false && !isRestrictedChromeUrl(url)
       ? waitForTabComplete(tabId, url, 10_000)
       : Promise.resolve(),
@@ -887,9 +891,12 @@ async function attachUserTab(params: Record<string, unknown>): Promise<ChromeTab
   const task = typeof params.task === 'string' && params.task.trim() ? params.task.trim() : undefined;
   const now = Date.now();
 
+  const clientId = owner(params);
+  assertOwner(tabId, clientId);
   // Only mark as borrowed if not already an agent-owned tab
   if (!state.ownedTabs[key]) {
     state.borrowedTabs[key] = {
+      clientId,
       task: task ?? state.borrowedTabs[key]?.task,
       attachedAt: state.borrowedTabs[key]?.attachedAt ?? now,
       lastUsedAt: now,
@@ -953,6 +960,11 @@ async function ungroupBeforeClose(tabs: chrome.tabs.Tab[]): Promise<void> {
   await chrome.tabs.ungroup(grouped as [number, ...number[]]);
 }
 
+function assertOwner(id: number, clientId: string): void {
+  const rec = state.ownedTabs[id] ?? state.borrowedTabs[id];
+  if (rec && rec.clientId !== clientId) throw Error(`Tab #${id} belongs to another task session`);
+}
+
 async function closeTabs(params: Record<string, unknown>): Promise<{ closed: number[]; detached: number[]; failed: number[]; missing: number[] }> {
   await loadState();
   const rawIds = Array.isArray(params.tabIds)
@@ -968,6 +980,7 @@ async function closeTabs(params: Record<string, unknown>): Promise<{ closed: num
 
   for (const tabId of rawIds) {
     if (!Number.isInteger(tabId)) continue;
+    assertOwner(tabId, owner(params));
     const key = String(tabId);
     const isOwned = Boolean(state.ownedTabs[key]);
     if (isOwned) {
@@ -1004,6 +1017,7 @@ async function releaseTabs(params: Record<string, unknown>): Promise<{ released:
   const released: number[] = [];
   for (const tabId of rawIds) {
     if (!Number.isInteger(tabId)) continue;
+    assertOwner(tabId, owner(params));
     await detachDebugger(tabId);
     const key = String(tabId);
     if (state.borrowedTabs[key]) {
@@ -1021,6 +1035,9 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
   const task = typeof params.task === 'string' && params.task.trim() ? params.task.trim() : undefined;
   const explicitIds = Array.isArray(params.tabIds) ? new Set(params.tabIds.map(Number)) : undefined;
   const includeKeepOpen = Boolean(params.includeKeepOpen ?? false);
+  const clientId = owner(params);
+  const key = taskKey(clientId, task ?? '');
+  if (!task && !explicitIds) throw Error('Specify a task or tab IDs');
 
   const ownedToClose: number[] = [];
   const kept: number[] = [];
@@ -1030,18 +1047,14 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
 
   for (const [idStr, rec] of Object.entries(state.ownedTabs)) {
     const id = Number(idStr);
-    const matchesTask = task ? rec.task === task : !explicitIds;
-    const matchesExplicit = explicitIds ? explicitIds.has(id) : false;
-    if (matchesTask || matchesExplicit) {
+    if (rec.clientId === clientId && (!task || rec.task === task) && (!explicitIds || explicitIds.has(id))) {
       (includeKeepOpen || !rec.keepOpen ? ownedToClose : kept).push(id);
     }
   }
 
   for (const [idStr, rec] of Object.entries(state.borrowedTabs)) {
     const id = Number(idStr);
-    const matchesTask = task ? rec.task === task : !explicitIds;
-    const matchesExplicit = explicitIds ? explicitIds.has(id) : false;
-    if (matchesTask || matchesExplicit) {
+    if (rec.clientId === clientId && (!task || rec.task === task) && (!explicitIds || explicitIds.has(id))) {
       borrowedToDetach.push(id);
     }
   }
@@ -1059,10 +1072,10 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
     detachedBorrowed.push(tabId);
   }
 
-  if (task && state.taskGroups[task]) {
-    const stillHasOwned = Object.values(state.ownedTabs).some((r) => r.task === task);
+  if (task && state.taskGroups[key]) {
+    const stillHasOwned = Object.values(state.ownedTabs).some((r) => r.clientId === clientId && r.task === task);
     if (!stillHasOwned) {
-      delete state.taskGroups[task];
+      delete state.taskGroups[key];
     }
   }
 
@@ -1089,14 +1102,17 @@ async function getStatus(): Promise<Record<string, unknown>> {
   const groups: TaskGroupSummary[] = [];
   const byTask = new Map<string, number[]>();
   for (const [idStr, rec] of Object.entries(state.ownedTabs)) {
-    const arr = byTask.get(rec.task) ?? [];
+    const key = taskKey(rec.clientId, rec.task);
+    const arr = byTask.get(key) ?? [];
     arr.push(Number(idStr));
-    byTask.set(rec.task, arr);
+    byTask.set(key, arr);
   }
-  for (const [task, tabIds] of byTask.entries()) {
-    const g = state.taskGroups[task];
+  for (const [key, tabIds] of byTask.entries()) {
+    const { clientId, task } = state.ownedTabs[tabIds[0]!]!;
+    const g = state.taskGroups[key];
     const liveGroup = g ? await chrome.tabGroups.get(g.groupId).catch(() => undefined) : undefined;
     groups.push({
+      clientId,
       task,
       groupId: liveGroup?.id ?? g?.groupId,
       color: (liveGroup?.color as ChromeGroupColor) ?? g?.color,
@@ -1700,6 +1716,7 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
 
     const now = Date.now();
     state.ownedTabs[String(details.tabId)] = {
+      clientId: parent.clientId,
       task: parent.task,
       keepOpen: parent.keepOpen,
       createdAt: now,
@@ -1707,12 +1724,12 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
     };
     await saveState();
 
-    await placeOwnedTabInTaskGroup(details.tabId, childTab.windowId, parent.task).catch(() => undefined);
+    await placeOwnedTabInTaskGroup(details.tabId, childTab.windowId, parent.task, parent.clientId).catch(() => undefined);
     await updateBadge();
     sendWire({
       type: 'event',
       event: 'tab.adopted',
-      payload: { tabId: details.tabId, sourceTabId: details.sourceTabId, task: parent.task },
+      payload: { tabId: details.tabId, sourceTabId: details.sourceTabId, task: parent.task, clientId: parent.clientId, keepOpen: parent.keepOpen, lastUsedAt: now },
     });
   })();
 });
@@ -1782,20 +1799,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return;
     }
     if (msg?.type === 'popup:close_owned') {
-      sendResponse(await finishTask({ includeKeepOpen: true }));
+      const sessions = new Set(Object.values(state.ownedTabs).map(r => r.clientId));
+      const results = [];
+      for (const clientId of sessions) {
+        if (clientId) results.push(await finishTask({ clientId, tabIds: Object.keys(state.ownedTabs), includeKeepOpen: true }));
+      }
+      sendResponse(results);
       return;
     }
     if (msg?.type === 'popup:close_task' && typeof msg.task === 'string') {
-      sendResponse(await finishTask({ task: msg.task, includeKeepOpen: true }));
+      sendResponse(await finishTask({ clientId: msg.clientId, task: msg.task, includeKeepOpen: true }));
       return;
     }
     if (msg?.type === 'popup:toggle_group' && typeof msg.task === 'string') {
       const collapsed = Boolean(msg.collapsed);
-      sendResponse(await updateTaskGroup({ task: msg.task, collapsed }).catch((e) => ({ error: String(e) })));
+      sendResponse(await updateTaskGroup({ clientId: msg.clientId, task: msg.task, collapsed }).catch((e) => ({ error: String(e) })));
       return;
     }
     if (msg?.type === 'popup:detach_tab' && typeof msg.tabId === 'number') {
-      sendResponse(await releaseTabs({ tabId: msg.tabId }));
+      sendResponse(await releaseTabs({ clientId: state.borrowedTabs[msg.tabId]?.clientId, tabId: msg.tabId }));
       return;
     }
     if (msg?.type === 'popup:focus_tab' && typeof msg.tabId === 'number') {

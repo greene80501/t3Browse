@@ -26,6 +26,7 @@ export interface ChromeTabInfo {
   groupColor?: ChromeGroupColor;
   groupCollapsed?: boolean;
   ownership: TabOwnership;
+  clientId?: string;
   task?: string;
   keepOpen?: boolean;
   attached: boolean;
@@ -34,6 +35,7 @@ export interface ChromeTabInfo {
 }
 
 export interface TaskGroupSummary {
+  clientId?: string;
   task: string;
   groupId?: number;
   color?: ChromeGroupColor;

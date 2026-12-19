@@ -1,4 +1,5 @@
 interface TaskGroupItem {
+  clientId?: string;
   task: string;
   groupId?: number;
   color?: string;
@@ -203,7 +204,7 @@ function renderSessions(status: PopupStatus): void {
     const tabsLabel = `${g.tabIds.length} ${g.tabIds.length === 1 ? 'tab' : 'tabs'}`;
 
     rows.push(`
-      <div class="row" data-focus-tab="${firstTabId}" title="Jump to ${escapeHtml(g.task)}">
+      <div class="row" data-client="${escapeHtml(g.clientId ?? '')}" data-focus-tab="${firstTabId}" title="Jump to ${escapeHtml(g.task)}">
         <span class="dot" style="background:${dotColor}"></span>
         <span class="row-title">${escapeHtml(g.task)}</span>
         <span class="row-meta">${g.collapsed ? 'Collapsed · ' : ''}${tabsLabel}</span>
@@ -345,9 +346,10 @@ sessionsBody.addEventListener('click', async (e) => {
   const target = (e.target as HTMLElement).closest('button, [data-focus-tab]') as HTMLElement | null;
   if (!target) return;
 
+  const clientId = target.closest('[data-client]')?.getAttribute('data-client');
   const closeTask = target.getAttribute('data-close-task');
   if (closeTask) {
-    await chrome.runtime.sendMessage({ type: 'popup:close_task', task: closeTask });
+    await chrome.runtime.sendMessage({ type: 'popup:close_task', clientId, task: closeTask });
     await refresh();
     return;
   }
@@ -355,7 +357,7 @@ sessionsBody.addEventListener('click', async (e) => {
   const toggleGroup = target.getAttribute('data-toggle-group');
   if (toggleGroup) {
     const collapsed = target.getAttribute('data-next-collapsed') === 'true';
-    await chrome.runtime.sendMessage({ type: 'popup:toggle_group', task: toggleGroup, collapsed });
+    await chrome.runtime.sendMessage({ type: 'popup:toggle_group', clientId, task: toggleGroup, collapsed });
     await refresh();
     return;
   }
