@@ -833,7 +833,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
               ...input,
               action: 'open',
               task: input.task || 'Agent',
-            });
+            }, scope);
           }
           const available = this.engine.formatTabList(tabs.slice(0, 15));
           throw new Error(

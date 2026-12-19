@@ -258,3 +258,16 @@ test('inline links return the page title and targets, title alone skips DOM extr
   assert.match((await daemon.handleTabs({ ...args, view: 'title' })).text, /Example Domain/);
   assert.equal(views, 1);
 });
+
+test('use with openIfMissing cleans up its fallback tab when a run fails', async () => {
+  const { daemon, requests } = fixture([]);
+  const call = daemon.call;
+  daemon.call = async (method, args) => method === 'tabs.open'
+    ? { tabId: 54, url: args.url, status: 'complete' }
+    : call(method, args);
+  await assert.rejects(daemon.handleRun({ clientId: 'a', code: `
+    await tabs.use({url:'https://example.org', task:'Lookup', openIfMissing:true});
+    throw Error('lookup failed');
+  ` }), /lookup failed/);
+  assert.deepEqual(requests.map(r => [r.method, r.tabIds, r.includeKeepOpen]), [['tabs.finishTask', [54], false]]);
+});
