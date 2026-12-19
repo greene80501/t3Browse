@@ -289,3 +289,54 @@ test('scripts clear stale selections on cleanup and preserve kept and unrelated 
     assert.equal(kept.tabId, tabId);
   }
 });
+
+test('readMany reads in order without listing, changing selection or finishing other task tabs', async () => {
+  const { daemon } = fixture([]);
+  const calls = [];
+  daemon.call = async (method, args) => {
+    calls.push(method);
+    if (method === 'tabs.finishTask') {
+      assert.deepEqual(args.tabIds, [21]);
+      assert.equal(args.includeKeepOpen, false);
+      return { closedOwned: [21], detachedBorrowed: [] };
+    }
+    if (method === 'tabs.visit') assert.equal(args.tabId, 21);
+    else {
+      assert.equal(method, 'tabs.open');
+      assert.equal(args.reading, true);
+      assert.equal(args.grouping, 'never');
+    }
+    return { tabId: 21, status: 'complete', url: args.url, title: args.url.slice(-1) };
+  };
+  daemon.engine.view = async (id, opts) => {
+    assert.equal(id, 21);
+    assert.equal(opts.mode, 'links');
+    return { text: 'Link' };
+  };
+  const out = await daemon.handleRun({ clientId: 'a', code: `
+    page.setTab(15);
+    return tabs.readMany({task:'Research', urls:['https://example.org/1','https://example.org/2'], view:'links'});
+  ` });
+  assert.equal(daemon.clients.get('a').currentTabId, 15);
+  assert.equal(out.tabId, 15);
+  assert.deepEqual(JSON.parse(out.text.slice(out.text.indexOf('\n'))), ['1\nLink', '2\nLink']);
+  assert.deepEqual(calls, ['tabs.open', 'tabs.visit', 'tabs.finishTask']);
+  assert.equal(daemon.activeOperations.size, 0);
+});
+
+test('readMany validates all targets first and cleans up on mid-batch failure', async () => {
+  const { daemon, requests } = fixture([]);
+  const call = daemon.call;
+  daemon.call = async (method, args) => {
+    if (method === 'tabs.open') return { tabId: 7, status: 'complete', url: args.url };
+    if (method === 'tabs.visit') throw Error('protected site');
+    return call(method, args);
+  };
+  const run = url => daemon.handleRun({ clientId: 'a', code: `
+    return tabs.readMany({task:'Research', urls:['https://example.org','${url}'], view:'title'});
+  ` });
+  await assert.rejects(run('chrome://settings'), /HTTP/);
+  assert.equal(requests.length, 0);
+  await assert.rejects(run('https://example.net'), /protected site/);
+  assert.deepEqual(requests.map(r => r.tabIds), [[7]]);
+});

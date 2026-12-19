@@ -711,7 +711,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
   }
 
-  private async performTabs(input: TabsToolInput, scope?: RunScope): Promise<ToolResult> {
+  private async performTabs(input: TabsToolInput, scope?: RunScope, reference?: { tabId?: number }): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
 
     if (scope?.ended) throw Error('This run has ended.');
@@ -751,17 +751,22 @@ export class T3BrowseDaemon implements ExtensionBridge {
         const task = input.task?.trim() || 'Agent';
         scope?.tasks.add(task);
         const reading = input.action === 'visit';
-        const candidate = reading ? (await this.call<ChromeTabInfo[]>('tabs.list', {
-          task, clientId: client.clientId, readingOnly: true,
-        })).find(t =>
-          t.reading && !t.keepOpen && !t.active && !t.pinned && t.ownership === 'owned' &&
-          t.task === task && t.clientId === client.clientId &&
-          (this.activeOperations.get(t.tabId) ?? 0) === (scope?.held.has(t.tabId) ? 1 : 0) &&
-          !this.engine.hasPersistentCdpHold(t.tabId)
-        ) : undefined;
-        const info = candidate
-          ? await this.withTabOperation(candidate.tabId, () => this.call<ChromeTabInfo>('tabs.visit', {
-              tabId: candidate.tabId, clientId: client.clientId, task, url,
+        // One-off and batch reads never borrow the task's working tab or change its selection.
+        let candidateId = reference?.tabId;
+        if (reading && !reference) {
+          const candidates = await this.call<ChromeTabInfo[]>('tabs.list', {
+            task, clientId: client.clientId, readingOnly: true,
+          });
+          candidateId = candidates.find(t =>
+            t.reading && !t.keepOpen && !t.active && !t.pinned && t.ownership === 'owned' &&
+            t.task === task && t.clientId === client.clientId &&
+            (this.activeOperations.get(t.tabId) ?? 0) === (scope?.held.has(t.tabId) ? 1 : 0) &&
+            !this.engine.hasPersistentCdpHold(t.tabId)
+          )?.tabId;
+        }
+        const info = candidateId !== undefined
+          ? await this.withTabOperation(candidateId, () => this.call<ChromeTabInfo>('tabs.visit', {
+              tabId: candidateId, clientId: client.clientId, task, url,
             }))
           : await this.call<ChromeTabInfo>('tabs.open', {
               reading,
@@ -774,16 +779,16 @@ export class T3BrowseDaemon implements ExtensionBridge {
               collapsed: input.collapsed ?? false,
               keepOpen: input.keepOpen ?? false,
             });
-        if (candidate) {
+        if (candidateId !== undefined) {
           this.engine.clearTabState(info.tabId);
           this.tabStateStore.delete(info.tabId);
         }
-        client.currentTabId = info.tabId;
+        if (!reference) client.currentTabId = info.tabId;
         client.ownedTabIds.add(info.tabId);
         client.tasks.add(task);
         this.touchTab(info.tabId, 'owned', info.keepOpen ?? input.keepOpen ?? false, client.clientId);
 
-        if (scope && !candidate) {
+        if (scope && candidateId === undefined) {
           scope.opened.add(info.tabId);
           if (scope.ended) {
             await this.cleanRun(scope);
@@ -798,7 +803,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
         const inline = input.view && input.view !== 'none' && url !== 'about:blank';
         const needsTitle = input.view === 'title' || input.view === 'links';
-        let text = `${candidate ? 'Reused' : 'Opened'} #${info.tabId} "${task}"`;
+        let text = `${candidateId !== undefined ? 'Reused' : 'Opened'} #${info.tabId} "${task}"`;
         if (!inline || needsTitle) text += ` ${compactDisplayUrl(info.url)}`;
         text += ` [${info.keepOpen ? 'kept' : 'temporary'}${info.groupId >= 0 ? ', group #' + info.groupId : ''}]`;
         if (needsTitle) text += '\n' + (info.title || '(untitled)');
@@ -943,6 +948,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         });
         for (const id of res.kept ?? []) this.touchTab(id, 'owned', true, client.clientId);
         for (const id of [...res.closedOwned, ...(res.missing ?? [])]) {
+          scope?.opened.delete(id);
           client.ownedTabIds.delete(id);
           this.tabTouchTimes.delete(id);
           if (client.currentTabId === id) client.currentTabId = undefined;
@@ -1064,6 +1070,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
           handleTabs: (t) => {
             if (scope.ended) throw Error('This run has ended.');
             return this.handleTabs(t, scope);
+          },
+          readReference: async (url, task, tabId) => {
+            const result = await this.performTabs({
+              action: 'visit', clientId: client.clientId, url, task, grouping: 'never',
+            }, scope, { tabId });
+            return result.data as ChromeTabInfo;
           },
           getCurrentTabId: () => client.currentTabId,
           holdTab: hold,

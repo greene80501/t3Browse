@@ -1,10 +1,16 @@
 import vm from 'node:vm';
-import type { ActStep, ManageToolInput, TabsToolInput, ToolResult, ViewToolInput } from '../shared/protocol.js';
+import type { ActStep, ChromeTabInfo, ManageToolInput, TabsToolInput, ToolResult, ViewToolInput } from '../shared/protocol.js';
 import type { BrowserEngine } from './browser-engine.js';
 
 export type TargetArg =
   | string
   | { ref?: string; selector?: string; label?: string; text?: string; role?: string; x?: number; y?: number };
+
+interface ReadOptions {
+  task: string;
+  view?: TabsToolInput['view'];
+  maxChars?: number;
+}
 
 export interface SandboxTabsApi {
   list(query?: string | Pick<TabsToolInput, 'task' | 'query' | 'tabId' | 'active'>): Promise<ToolResult>;
@@ -31,7 +37,8 @@ export interface SandboxTabsApi {
     view?: TabsToolInput['view'];
     maxChars?: number;
   }): Promise<ToolResult>;
-  read(opts: { url: string; task: string; view?: TabsToolInput['view']; maxChars?: number }): Promise<ToolResult>;
+  read(opts: ReadOptions & { url: string }): Promise<ToolResult>;
+  readMany(opts: ReadOptions & { urls: string[] }): Promise<string[]>;
   keepTask(task: string): Promise<ToolResult>;
   closeTask(task: string): Promise<ToolResult>;
   keep(tabId?: number): Promise<ToolResult>;
@@ -46,6 +53,7 @@ export interface RunSandboxContext {
   clientId?: string;
   engine: BrowserEngine;
   handleTabs: (input: TabsToolInput) => Promise<ToolResult>;
+  readReference: (url: string, task: string, tabId?: number) => Promise<ChromeTabInfo>;
   getCurrentTabId: () => number | undefined;
   holdTab: (id: number) => void;
   setCurrentTabId: (id: number) => void;
@@ -285,6 +293,43 @@ export async function executeRunScript(
     return result;
   };
 
+  async function readReferences(urls: string[], opts: ReadOptions): Promise<ToolResult[]> {
+    if (!Array.isArray(urls) || !urls.length || !opts.task?.trim()) throw Error('Provide a task and at least one URL');
+    const targets = Array.from(urls, url => {
+      if (typeof url !== 'string' || !/^https?:\/\//i.test(url) || !URL.canParse(url)) {
+        throw Error('Reference reads require HTTP or HTTPS URLs');
+      }
+      return url;
+    });
+    const results: ToolResult[] = [];
+    let id: number | undefined;
+    try {
+      for (const url of targets) {
+        const tab = await ctx.readReference(url, opts.task, id);
+        id = tab.tabId;
+        ctx.holdTab(id);
+        const title = tab.title || '(untitled)';
+        if (opts.view === 'title') {
+          results.push({ text: title, tabId: id });
+          continue;
+        }
+        const mode = opts.view === 'interactive' ? 'snapshot' : opts.view === 'none' ? 'outline' : opts.view;
+        const result = await ctx.engine.view(id, {
+          mode: mode ?? 'outline', maxChars: opts.maxChars, interactiveOnly: opts.view === 'interactive',
+        });
+        results.push(mode === 'links' ? { ...result, text: title + '\n' + result.text } : result);
+      }
+      return results;
+    } finally {
+      if (id !== undefined) {
+        const done = await ctx.handleTabs({ action: 'finish', task: opts.task, tabId: id, clientId: ctx.clientId });
+        const state = done.data as { failed?: number[]; kept?: number[] };
+        if (state?.failed?.length) throw Error(done.text);
+        if (state?.kept?.length) logs.push(done.text);
+      }
+    }
+  }
+
   const tabs: SandboxTabsApi = {
     list: (filter) => ctx.handleTabs({
       ...(typeof filter === 'string' ? { query: filter } : filter),
@@ -314,21 +359,8 @@ export async function executeRunScript(
       }
       return res;
     },
-    read: async (opts) => {
-      // Parallel reference reads do not share page.tabId or persist a tab after extraction.
-      const opened = await ctx.handleTabs({ action: 'open', task: opts.task, url: opts.url, clientId: ctx.clientId });
-      const id = opened.tabId;
-      if (id === undefined) throw Error('No tab returned for reference read');
-      try {
-        ctx.holdTab(id);
-        if (opts.view === 'title') return { text: (opened.data as { title?: string }).title || '(untitled)', tabId: id };
-        const mode = opts.view === 'interactive' ? 'snapshot' : opts.view === 'none' ? 'outline' : opts.view;
-        return await ctx.engine.view(id, { mode: mode ?? 'outline', maxChars: opts.maxChars, interactiveOnly: opts.view === 'interactive' });
-      } finally {
-        const done = await ctx.handleTabs({ action: 'finish', task: opts.task, tabId: id, clientId: ctx.clientId });
-        if ((done.data as { failed?: number[] })?.failed?.length) throw Error(done.text);
-      }
-    },
+    read: async (opts) => (await readReferences([opts.url], opts))[0]!,
+    readMany: async (opts) => (await readReferences(opts.urls, opts)).map(result => result.text),
     keepTask: (task) => ctx.handleTabs({ action: 'keep', task, clientId: ctx.clientId }),
     closeTask: (task) => cleanup({ action: 'close', task }),
     keep: (tabId) => ctx.handleTabs({ action: 'keep', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
