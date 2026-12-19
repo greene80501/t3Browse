@@ -795,7 +795,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         }
 
         let text = `${candidate ? 'Reused' : 'Opened'} owned tab #${info.tabId} for "${task}" (${compactDisplayUrl(info.url)})`;
-        text += info.keepOpen ? ' [kept]' : ' [temporary]';
+        text += ` [${info.keepOpen ? 'kept' : 'temporary'}${info.groupId >= 0 ? ', group #' + info.groupId : ''}]`;
         if (input.view && input.view !== 'none' && url !== 'about:blank') {
           const viewOpts: ViewToolInput =
             input.view === 'interactive'
@@ -948,11 +948,11 @@ export class T3BrowseDaemon implements ExtensionBridge {
         }
         if (task && !tabIds && !res.failed?.length) client.tasks.delete(task);
         const parts: string[] = [];
-        if (res.closedOwned.length > 0) parts.push(`closed ${res.closedOwned.length} owned tab(s)`);
+        if (res.closedOwned.length > 0) parts.push(`closed #${res.closedOwned.join(', #')}`);
         if (res.kept?.length) parts.push(`kept #${res.kept.join(', #')}`);
         if (res.missing?.length) parts.push(`already gone #${res.missing.join(', #')}`);
         if (res.failed?.length) parts.push(`failed to close #${res.failed.join(', #')} (still tracked)`);
-        if (res.detachedBorrowed.length > 0) parts.push(`detached ${res.detachedBorrowed.length} borrowed user tab(s) (left open)`);
+        if (res.detachedBorrowed.length > 0) parts.push(`released #${res.detachedBorrowed.join(', #')} (left open)`);
         return {
           text: parts.length ? `${res.failed?.length ? 'Incomplete cleanup' : 'Finished'}${task ? ` "${task}"` : ''}: ${parts.join('; ')}.` : 'Nothing open to clean up.',
           data: res,

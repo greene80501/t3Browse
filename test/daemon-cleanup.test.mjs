@@ -229,3 +229,15 @@ test('query and task restrict both list outputs in tools and scripts', async () 
   }
   await assert.rejects(daemon.handleTabs({ action: 'list', task: '  ' }), /nonempty/);
 });
+
+test('tool text shows group state and exact cleanup decisions without a second script', async () => {
+  const rows = [1, 2].map(id => ({ ...tab(id, 'a'), groupId: 44, groupTitle: 'Research', groupCollapsed: true, title: 'A', url: 'https://example.org/' }));
+  const { daemon } = fixture(rows);
+  const args = { action: 'list', task: 'Research', clientId: 'a' };
+  assert.equal((await daemon.handleTabs(args)).text.match(/group #44 collapsed/g).length, 2);
+  rows[1].groupId = -1;
+  assert.match((await daemon.handleTabs(args)).text, /#2 .*ungrouped/);
+  daemon.call = async () => ({ closedOwned: [1], kept: [2], detachedBorrowed: [3] });
+  const result = await daemon.handleTabs({ ...args, action: 'finish' });
+  assert.match(result.text, /closed #1.*kept #2.*released #3/);
+});

@@ -4104,7 +4104,10 @@ export class BrowserEngine {
         if (t.ownership === 'owned') flags.push(`owned:${t.task ?? 'Agent'}`);
         else if (t.ownership === 'borrowed') flags.push('user-tab:attached');
         if (t.ownership === 'owned') flags.push(t.keepOpen ? 'kept' : 'temporary');
-        if (t.groupTitle && t.ownership !== 'owned') flags.push(`group:"${t.groupTitle}"`);
+        if (t.groupId >= 0) {
+          const title = t.groupTitle && t.groupTitle !== t.task ? ` "${t.groupTitle}"` : '';
+          flags.push(`group #${t.groupId}${title}${t.groupCollapsed ? ' collapsed' : ''}`);
+        } else if (t.ownership === 'owned') flags.push('ungrouped');
         if (t.attached && t.ownership === 'user') flags.push('attached');
         if (t.protected) flags.push('protected');
         const flagStr = flags.length ? ` [${flags.join(', ')}]` : '';
