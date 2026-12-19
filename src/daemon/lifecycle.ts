@@ -200,6 +200,7 @@ export async function callDaemonTool(
   binEntryPath: string,
   endpoint: 'tabs' | 'view' | 'act' | 'run' | 'manage',
   payload: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<ToolResult> {
   const token = getOrCreateToken();
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -211,6 +212,7 @@ export async function callDaemonTool(
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
+        signal,
         body: JSON.stringify(payload),
       });
 

@@ -134,8 +134,8 @@ export async function startMcpServer(
         timeoutMs: z.number().int().optional(),
       },
     },
-    async (args) => {
-      const res = await callDaemonTool(binEntryPath, 'run', { ...args, clientId });
+    async (args, extra) => {
+      const res = await callDaemonTool(binEntryPath, 'run', { ...args, clientId }, extra.signal);
       return toMcpContent(res);
     },
   );

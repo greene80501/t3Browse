@@ -47,6 +47,14 @@ interface PendingExtCall {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface RunScope {
+  clientId: string;
+  opened: Set<number>;
+  tasks: Set<string>;
+  held: Map<number, () => void>;
+  ended: boolean;
+}
+
 interface ClientSession {
   clientId: string;
   currentTabId?: number;
@@ -559,6 +567,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
     const session = this.clients.get(clientId);
     if (!session || session.disconnectedAt !== undefined) return;
     session.disconnectedAt = Date.now();
+    for (const run of this.running) if (run.clientId === clientId) run.ended = true;
+    for (const id of session.ownedTabIds) {
+      if (this.isConnected() && this.tabTouchTimes.get(id)?.keepOpen) {
+        void this.call('debugger.detach', { tabId: id }).catch(() => undefined);
+      }
+    }
     session.disconnectTimer = setTimeout(() => {
       session.disconnectTimer = undefined;
       void this.runSweep();
@@ -663,17 +677,26 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
   // ── High-Level Tool Handlers ─────────────────────────────────────────────
 
+  private readonly running = new Set<RunScope>();
+
+  private async cleanRun(scope: RunScope): Promise<void> {
+    if (!scope.opened.size || !this.isConnected()) return;
+    await this.cleanIdleTabs(scope.clientId, [...scope.opened], false).catch(() => {
+      this.needsReconcile = true;
+    });
+  }
+
   private readonly visits = new Map<string, Promise<ToolResult>>();
 
-  public async handleTabs(input: TabsToolInput, heldByRun?: ReadonlyMap<number, () => void>): Promise<ToolResult> {
-    if (input.action !== 'visit') return this.performTabs(input);
+  public async handleTabs(input: TabsToolInput, scope?: RunScope): Promise<ToolResult> {
+    if (input.action !== 'visit') return this.performTabs(input, scope);
     if (!input.url || !/^https?:\/\//i.test(normalizeNavigateUrl(input.url))) throw Error('visit requires an HTTP or HTTPS URL');
     if (input.focus || input.tabId !== undefined) throw Error('visit selects a background reading tab. Use open for a new tab.');
     const key = JSON.stringify([input.clientId, input.task?.trim() || 'Agent']);
     const previous = this.visits.get(key);
     const visit = (async () => {
       if (previous) await previous.catch(() => undefined);
-      return this.performTabs(input, heldByRun);
+      return this.performTabs(input, scope);
     })();
     this.visits.set(key, visit);
     try {
@@ -683,9 +706,17 @@ export class T3BrowseDaemon implements ExtensionBridge {
     }
   }
 
-  private async performTabs(input: TabsToolInput, heldByRun?: ReadonlyMap<number, () => void>): Promise<ToolResult> {
+  private async performTabs(input: TabsToolInput, scope?: RunScope): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
 
+    if (scope?.ended) throw Error('This run has ended.');
+    if (input.action === 'close' && !scope) {
+      for (const run of this.running) {
+        const id = input.tabId ?? (input.task ? undefined : client.currentTabId);
+        if (run.clientId !== client.clientId) continue;
+        if (id !== undefined ? run.held.has(id) || run.opened.has(id) : run.tasks.has(input.task?.trim() ?? '')) run.ended = true;
+      }
+    }
     const closeTask = input.action === 'close' && input.task !== undefined && input.tabId === undefined;
     if (closeTask && !input.task?.trim()) throw Error('A task name is required for task close');
     if (input.keepTabIds !== undefined && input.action !== 'finish') throw Error('keepTabIds requires finish');
@@ -705,11 +736,12 @@ export class T3BrowseDaemon implements ExtensionBridge {
           );
         }
         const task = input.task?.trim() || 'Agent';
+        scope?.tasks.add(task);
         const reading = input.action === 'visit';
         const candidate = reading ? (await this.call<ChromeTabInfo[]>('tabs.list')).find(t =>
           t.reading && !t.keepOpen && !t.active && !t.pinned && t.ownership === 'owned' &&
           t.task === task && t.clientId === client.clientId &&
-          (this.activeOperations.get(t.tabId) ?? 0) === (heldByRun?.has(t.tabId) ? 1 : 0) &&
+          (this.activeOperations.get(t.tabId) ?? 0) === (scope?.held.has(t.tabId) ? 1 : 0) &&
           !this.engine.hasPersistentCdpHold(t.tabId)
         ) : undefined;
         const info = candidate
@@ -735,6 +767,14 @@ export class T3BrowseDaemon implements ExtensionBridge {
         client.ownedTabIds.add(info.tabId);
         client.tasks.add(task);
         this.touchTab(info.tabId, 'owned', info.keepOpen ?? input.keepOpen ?? false, client.clientId);
+
+        if (scope && !candidate) {
+          scope.opened.add(info.tabId);
+          if (scope.ended) {
+            await this.cleanRun(scope);
+            throw Error('This run ended before the tab finished opening.');
+          }
+        }
 
         if (this.hasScriptingOps() && url !== 'about:blank' && !(info.status === 'complete' && info.url && info.url !== 'about:blank')) {
           await this.withTabOperation(info.tabId, () =>
@@ -974,13 +1014,19 @@ export class T3BrowseDaemon implements ExtensionBridge {
     return await this.withTabOperation(tabId, () => this.engine.act(tabId, steps, input.returnView ?? defaultReturnView));
   }
 
-  public async handleRun(input: RunToolInput): Promise<ToolResult> {
+  public async handleRun(input: RunToolInput, signal?: AbortSignal): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
     // A run can switch tabs and still be awaiting earlier page operations in parallel.
     const held = new Map<number, () => void>();
-    let finished = false;
+    const scope: RunScope = { clientId: client.clientId, opened: new Set(), tasks: new Set(), held, ended: false };
+    this.running.add(scope);
+    const cancel = () => {
+      scope.ended = true;
+      void this.cleanRun(scope);
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
     const hold = (id: number) => {
-      if (finished) throw new Error('This run has ended.');
+      if (scope.ended) throw new Error('This run has ended.');
       if (!held.has(id)) held.set(id, this.beginOperation(id));
     };
     try {
@@ -991,8 +1037,8 @@ export class T3BrowseDaemon implements ExtensionBridge {
           clientId: client.clientId,
           engine: this.engine,
           handleTabs: (t) => {
-            if (finished) throw Error('This run has ended.');
-            return this.handleTabs(t, held);
+            if (scope.ended) throw Error('This run has ended.');
+            return this.handleTabs(t, scope);
           },
           getCurrentTabId: () => client.currentTabId,
           holdTab: hold,
@@ -1004,8 +1050,14 @@ export class T3BrowseDaemon implements ExtensionBridge {
         },
         input.timeoutMs ?? 60_000,
       );
+    } catch (error) {
+      scope.ended = true;
+      await this.cleanRun(scope);
+      throw error;
     } finally {
-      finished = true;
+      scope.ended = true;
+      signal?.removeEventListener('abort', cancel);
+      this.running.delete(scope);
       for (const end of held.values()) end();
     }
   }
@@ -1150,7 +1202,9 @@ export class T3BrowseDaemon implements ExtensionBridge {
       }
       if (req.method === 'POST' && url.pathname === '/tool/run') {
         const t0 = Date.now();
-        const out = await this.handleRun(body as unknown as RunToolInput);
+        const controller = new AbortController();
+        res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+        const out = await this.handleRun(body as unknown as RunToolInput, controller.signal);
         this.reportActivity('run script', t0);
         this.sendJson(res, 200, out);
         return;

@@ -153,3 +153,31 @@ test('a run can reuse its own reading tab without releasing its idle guard', asy
   assert.equal(tabs.length, 1);
   assert.equal(daemon.activeOperations.size, 0);
 });
+
+test('run failure and cancellation clean only newly opened temporary tabs and block later opens', async () => {
+  for (const mode of ['failed', 'aborted', 'closed']) {
+    const { daemon } = fixture([]);
+    const controller = new AbortController();
+    const calls = [];
+    daemon.call = async (method, args) => {
+      calls.push([method, args]);
+      if (method === 'tabs.open') return { tabId: 9, url: args.url, status: 'complete' };
+      if (method === 'tabs.close') return { closed: [9], detached: [] };
+      return { closedOwned: [9], detachedBorrowed: [] };
+    };
+    const run = daemon.handleRun({ clientId: 'one', code: `
+      await tabs.open({ url: 'https://example.org', task: 'Review' });
+      await sleep(40);
+      if ('${mode}' === 'failed') throw Error('deliberate');
+      await tabs.open({ url: 'https://example.com', task: 'Review' });
+    ` }, controller.signal);
+    await new Promise(resolve => setTimeout(resolve, 8));
+    if (mode === 'aborted') controller.abort();
+    if (mode === 'closed') await daemon.handleTabs({ action: 'close', tabId: 9, clientId: 'one' });
+    await assert.rejects(run, /deliberate|ended/);
+    assert.equal(calls.filter(([m]) => m === 'tabs.open').length, 1);
+    const cleanup = calls.find(([m]) => m === 'tabs.finishTask')[1];
+    assert.deepEqual(cleanup.tabIds, [9]);
+    assert.equal(cleanup.includeKeepOpen, false);
+  }
+});
