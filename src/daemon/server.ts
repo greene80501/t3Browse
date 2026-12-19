@@ -653,7 +653,27 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
   // ── High-Level Tool Handlers ─────────────────────────────────────────────
 
+  private readonly visits = new Map<string, Promise<ToolResult>>();
+
   public async handleTabs(input: TabsToolInput): Promise<ToolResult> {
+    if (input.action !== 'visit') return this.performTabs(input);
+    if (!input.url || !/^https?:\/\//i.test(normalizeNavigateUrl(input.url))) throw Error('visit requires an HTTP or HTTPS URL');
+    if (input.focus || input.tabId !== undefined) throw Error('visit selects a background reading tab. Use open for a new tab.');
+    const key = JSON.stringify([input.clientId, input.task?.trim() || 'Agent']);
+    const previous = this.visits.get(key);
+    const visit = (async () => {
+      if (previous) await previous.catch(() => undefined);
+      return this.performTabs(input);
+    })();
+    this.visits.set(key, visit);
+    try {
+      return await visit;
+    } finally {
+      if (this.visits.get(key) === visit) this.visits.delete(key);
+    }
+  }
+
+  private async performTabs(input: TabsToolInput): Promise<ToolResult> {
     const client = this.getClient(input.clientId);
 
     const closeTask = input.action === 'close' && input.task !== undefined && input.tabId === undefined;
@@ -666,6 +686,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         return { text: this.engine.formatTabList(tabs, input.query), data: tabs };
       }
 
+      case 'visit':
       case 'open': {
         const url = input.url ? normalizeNavigateUrl(input.url) : 'about:blank';
         if (isRestrictedChromeUrl(url)) {
@@ -674,7 +695,17 @@ export class T3BrowseDaemon implements ExtensionBridge {
           );
         }
         const task = input.task?.trim() || 'Agent';
-        const info = await this.call<ChromeTabInfo>('tabs.open', {
+        const reading = input.action === 'visit';
+        const candidate = reading ? (await this.call<ChromeTabInfo[]>('tabs.list')).find(t =>
+          t.reading && !t.keepOpen && !t.active && !t.pinned && t.ownership === 'owned' &&
+          t.task === task && t.clientId === client.clientId && !this.activeOperations.has(t.tabId)
+        ) : undefined;
+        const info = candidate
+          ? await this.withTabOperation(candidate.tabId, () => this.call<ChromeTabInfo>('tabs.visit', {
+              tabId: candidate.tabId, clientId: client.clientId, task, url,
+            }))
+          : await this.call<ChromeTabInfo>('tabs.open', {
+          reading,
           clientId: client.clientId,
           url,
           task,
@@ -683,6 +714,10 @@ export class T3BrowseDaemon implements ExtensionBridge {
           collapsed: input.collapsed ?? false,
           keepOpen: input.keepOpen ?? false,
         });
+        if (candidate) {
+          this.engine.clearTabState(info.tabId);
+          this.tabStateStore.delete(info.tabId);
+        }
         client.currentTabId = info.tabId;
         client.ownedTabIds.add(info.tabId);
         client.tasks.add(task);
@@ -693,7 +728,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
             this.engine.waitForLoadState(info.tabId, 'domcontentloaded', 3000, true)).catch(() => undefined);
         }
 
-        let text = `Opened owned tab #${info.tabId} in tab group "${info.groupTitle ?? task}" (${compactDisplayUrl(info.url)})`;
+        let text = `${candidate ? 'Reused' : 'Opened'} owned tab #${info.tabId} for "${task}" (${compactDisplayUrl(info.url)})`;
         text += info.keepOpen ? ' [kept]' : ' [temporary]';
         if (input.view && input.view !== 'none' && url !== 'about:blank') {
           const viewOpts: ViewToolInput =

@@ -26,6 +26,7 @@ export interface ChromeTabInfo {
   groupColor?: ChromeGroupColor;
   groupCollapsed?: boolean;
   ownership: TabOwnership;
+  reading?: boolean;
   clientId?: string;
   task?: string;
   keepOpen?: boolean;
@@ -94,6 +95,7 @@ export interface DownloadInfo {
 
 export type ExtMethod =
   | 'tabs.list'
+  | 'tabs.visit'
   | 'tabs.open'
   | 'tabs.attachUser'
   | 'tabs.keep'
@@ -203,7 +205,7 @@ export type ExtToDaemonMessage =
 // ── Tool API Contracts (MCP / CLI -> Daemon HTTP) ──────────────────────────
 
 export interface TabsToolInput {
-  action: 'list' | 'open' | 'use' | 'keep' | 'close' | 'release' | 'finish' | 'group';
+  action: 'list' | 'visit' | 'open' | 'use' | 'keep' | 'close' | 'release' | 'finish' | 'group';
   url?: string;
   title?: string;
   query?: string;

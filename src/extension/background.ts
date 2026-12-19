@@ -32,6 +32,7 @@ function owner(params: Record<string, unknown>): string {
 }
 
 interface OwnedTabRecord {
+  reading?: boolean;
   clientId: string;
   task: string;
   keepOpen: boolean;
@@ -635,6 +636,7 @@ function toTabInfo(tab: chrome.tabs.Tab, groupMap: Map<number, chrome.tabGroups.
     clientId: owned?.clientId ?? borrowed?.clientId,
     task: owned?.task ?? borrowed?.task,
     keepOpen: owned?.keepOpen,
+    reading: owned?.reading,
     attached: attachedTabs.has(tabId),
     protected: Boolean(matchProtectedDomain(tab.url ?? tab.pendingUrl ?? '', safety.protectedDomains)),
     lastUsedAt: owned?.lastUsedAt ?? borrowed?.lastUsedAt,
@@ -814,6 +816,36 @@ async function waitForTabComplete(tabId: number, url: string, timeoutMs = 10_000
   });
 }
 
+async function visitReadingTab(params: Record<string, unknown>): Promise<ChromeTabInfo> {
+  const tabId = Number(params.tabId);
+  const rec = state.ownedTabs[tabId];
+  const url = String(params.url);
+  if (!rec?.reading || rec.clientId !== owner(params) || rec.task !== params.task || rec.keepOpen) {
+    throw Error('Only temporary reading tabs in this task can be reused');
+  }
+  if (!/^https?:\/\//i.test(url)) throw Error('visit requires an HTTP or HTTPS destination');
+  assertUrlNotProtected(url);
+  await assertTabNotProtected(tabId);
+  const tab = await chrome.tabs.get(tabId);
+  const frames = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    func: () => Array.from(document.querySelectorAll('input, textarea, select, [contenteditable]')).some(el => {
+      if (el instanceof HTMLInputElement) return el.value !== el.defaultValue || el.checked !== el.defaultChecked;
+      if (el instanceof HTMLTextAreaElement) return el.value !== el.defaultValue;
+      if (el instanceof HTMLSelectElement) return Array.from(el.options).some(o => o.selected !== o.defaultSelected);
+      return el instanceof HTMLElement && el.isContentEditable && !!el.textContent;
+    }),
+  });
+  if (tab.active || tab.pinned || !frames.length || frames.some(frame => frame.result !== false)) {
+    await keepTabs({ clientId: rec.clientId, tabIds: [tabId] });
+    throw Error(`Kept #${tabId} because it is active, pinned or has input. Retry visit for a fresh tab.`);
+  }
+  if (state.ownedTabs[tabId] !== rec || rec.keepOpen) throw Error('The reading tab changed during navigation');
+  rec.lastUsedAt = Date.now();
+  await runNavigationAndWait(tabId, async () => { await chrome.tabs.update(tabId, { url }); }, 15_000);
+  return toTabInfo(await chrome.tabs.get(tabId), await getGroupMap());
+}
+
 async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabInfo> {
   await loadState();
   const url = typeof params.url === 'string' && params.url.trim() ? params.url.trim() : 'about:blank';
@@ -847,6 +879,7 @@ async function openOwnedTab(params: Record<string, unknown>): Promise<ChromeTabI
   state.ownedTabs[String(tabId)] = {
     task,
     clientId,
+    reading: params.reading === true,
     keepOpen,
     createdAt: now,
     lastUsedAt: now,
@@ -1473,6 +1506,9 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
     switch (req.method) {
       case 'tabs.list':
         result = await listTabs();
+        break;
+      case 'tabs.visit':
+        result = await visitReadingTab(params);
         break;
       case 'tabs.open':
         result = await openOwnedTab(params);

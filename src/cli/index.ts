@@ -94,6 +94,7 @@ Usage:
 
 Tab commands:
   t3browse tabs list [--query <q>]
+  t3browse tabs visit <url> --task <name> [--view outline]
   t3browse tabs open <url> --task "<name>" [--view outline|snapshot|interactive|text|markdown] [--focus] [--keep-open] [--collapsed]
   t3browse tabs use [url] [--active] [--title <t>] [--tab <id>] [--view outline|snapshot|text|markdown] [--open-if-missing] [--task "<name>"]
   t3browse tabs keep [--tab <id> | --task <name>]
@@ -572,11 +573,11 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
   }
 
   if (cmd === 'tabs') {
-    const action = (positional[0] ?? 'list') as 'list' | 'open' | 'use' | 'keep' | 'close' | 'release' | 'finish' | 'group';
+    const action = (positional[0] ?? 'list') as 'list' | 'visit' | 'open' | 'use' | 'keep' | 'close' | 'release' | 'finish' | 'group';
     const payload: Record<string, unknown> = {
       action,
       clientId: 'cli',
-      url: strFlag(flags.url) ?? (action === 'open' || action === 'use' ? positional[1] : undefined),
+      url: strFlag(flags.url) ?? (action === 'visit' || action === 'open' || action === 'use' ? positional[1] : undefined),
       title: strFlag(flags.title),
       query: strFlag(flags.query) ?? (action === 'list' ? positional[1] : undefined),
       tabId: numFlag(flags.tab) ?? numFlag(flags.tabId) ?? (action === 'keep' || action === 'close' || action === 'release' ? Number(positional[1]) || undefined : undefined),

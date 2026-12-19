@@ -115,3 +115,25 @@ test('finish preserves kept tabs and explicit task close overrides retention', a
   assert.deepEqual(requests.map(r => r.includeKeepOpen), [false, true]);
   await assert.rejects(daemon.handleTabs({ action: 'close', task: ' ' }), /task name/);
 });
+
+test('ten sequential visits use one tab and skip other sessions, kept, pinned, and ordinary tabs', async () => {
+  const tabs = [
+    { ...tab(1, 'a'), reading: true, keepOpen: true },
+    { ...tab(2, 'b'), reading: true }, tab(3, 'a'),
+    { ...tab(4, 'a'), reading: true, pinned: true },
+  ];
+  const { daemon } = fixture(tabs);
+  daemon.call = async (method, args) => {
+    if (method === 'tabs.list') return tabs;
+    if (method === 'tabs.open') tabs.push({ ...tab(tabs.length + 1, 'a'), reading: args.reading });
+    else assert.equal(method, 'tabs.visit');
+    const current = tabs.at(-1);
+    if (method === 'tabs.visit') assert.equal(args.tabId, current.tabId);
+    return { ...current, status: 'complete', url: args.url };
+  };
+  for (let i = 0; i < 10; i++) {
+    const res = await daemon.handleTabs({ action: 'visit', task: 'Research', clientId: 'a', url: 'https://example.org/' + i });
+    assert.equal(res.tabId, 5);
+  }
+  assert.equal(tabs.length, 5);
+});
