@@ -95,6 +95,7 @@ export type ExtMethod =
   | 'tabs.list'
   | 'tabs.open'
   | 'tabs.attachUser'
+  | 'tabs.keep'
   | 'tabs.close'
   | 'tabs.release'
   | 'tabs.finishTask'
@@ -201,7 +202,7 @@ export type ExtToDaemonMessage =
 // ── Tool API Contracts (MCP / CLI -> Daemon HTTP) ──────────────────────────
 
 export interface TabsToolInput {
-  action: 'list' | 'open' | 'use' | 'close' | 'release' | 'finish' | 'group';
+  action: 'list' | 'open' | 'use' | 'keep' | 'close' | 'release' | 'finish' | 'group';
   url?: string;
   title?: string;
   query?: string;
@@ -213,6 +214,7 @@ export interface TabsToolInput {
   focus?: boolean;
   collapsed?: boolean;
   keepOpen?: boolean;
+  keepTabIds?: number[];
   openIfMissing?: boolean;
   view?: 'none' | 'snapshot' | 'interactive' | 'outline' | 'text' | 'markdown';
   maxChars?: number;

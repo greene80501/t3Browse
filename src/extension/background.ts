@@ -72,6 +72,7 @@ const ALLOWED_WHEN_PAUSED = new Set<string>([
   'tabs.list',
   'tabs.close',
   'tabs.release',
+  'tabs.keep',
   'tabs.finishTask',
   'debugger.detach',
   'safety.get',
@@ -893,6 +894,7 @@ async function attachUserTab(params: Record<string, unknown>): Promise<ChromeTab
 
   const clientId = owner(params);
   assertOwner(tabId, clientId);
+  if (params.keepOpen === true && state.ownedTabs[key]) await keepTabs({ clientId, tabIds: [tabId] });
   // Only mark as borrowed if not already an agent-owned tab
   if (!state.ownedTabs[key]) {
     state.borrowedTabs[key] = {
@@ -1034,6 +1036,26 @@ async function releaseTabs(params: Record<string, unknown>): Promise<{ released:
   return { released };
 }
 
+async function keepTabs(params: Record<string, unknown>): Promise<{ kept: number[] }> {
+  await loadState();
+  const clientId = owner(params);
+  const task = typeof params.task === 'string' ? params.task.trim() : '';
+  const ids = Array.isArray(params.tabIds) ? [...new Set(params.tabIds.map(Number))]
+    : Object.keys(state.ownedTabs).map(Number).filter(id => task && state.ownedTabs[id]?.task === task && state.ownedTabs[id]?.clientId === clientId);
+  if (!ids.length) throw Error('No agent tabs matched. Specify a tab ID or a task.');
+  const live = new Set((await chrome.tabs.query({})).map(t => t.id));
+  for (const id of ids) {
+    const rec = state.ownedTabs[id];
+    if (!live.has(id) || !rec || rec.clientId !== clientId || (task && task !== rec.task)) {
+      throw Error(`Cannot keep #${id} outside this task. No tabs were closed.`);
+    }
+  }
+  for (const id of ids) state.ownedTabs[id]!.keepOpen = true;
+  // Never confirm retention or start cleanup if the decision was not persisted.
+  await chrome.storage.session.set({ [STORAGE_KEY]: state });
+  return { kept: ids };
+}
+
 async function finishTask(params: Record<string, unknown>): Promise<{ closedOwned: number[]; detachedBorrowed: number[]; kept: number[]; failed: number[]; missing: number[] }> {
   await loadState();
   const task = typeof params.task === 'string' && params.task.trim() ? params.task.trim() : undefined;
@@ -1043,6 +1065,12 @@ async function finishTask(params: Record<string, unknown>): Promise<{ closedOwne
   const key = taskKey(clientId, task ?? '');
   if (!task && !explicitIds) throw Error('Specify a task or tab IDs');
 
+  if (Array.isArray(params.keepTabIds) && params.keepTabIds.length) {
+    if (includeKeepOpen) throw Error('Cannot keep and explicitly close the same task');
+    const ids = params.keepTabIds.map(Number);
+    if (explicitIds && ids.some(id => !explicitIds.has(id))) throw Error('Keep selection is outside the cleanup scope');
+    await keepTabs({ clientId, task, tabIds: ids });
+  }
   const ownedToClose: number[] = [];
   const kept: number[] = [];
   const failed: number[] = [];
@@ -1456,6 +1484,9 @@ async function handleRequest(req: DaemonToExtRequest): Promise<void> {
         break;
       case 'tabs.release':
         result = await releaseTabs(params);
+        break;
+      case 'tabs.keep':
+        result = await keepTabs(params);
         break;
       case 'tabs.finishTask':
         result = await finishTask(params);

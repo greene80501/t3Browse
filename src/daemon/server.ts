@@ -690,6 +690,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
         }
 
         let text = `Opened owned tab #${info.tabId} in tab group "${info.groupTitle ?? task}" (${compactDisplayUrl(info.url)})`;
+        text += info.keepOpen ? ' [kept]' : ' [temporary]';
         if (input.view && input.view !== 'none' && url !== 'about:blank') {
           const viewOpts: ViewToolInput =
             input.view === 'interactive'
@@ -732,10 +733,14 @@ export class T3BrowseDaemon implements ExtensionBridge {
         const attached = await this.call<ChromeTabInfo>('tabs.attachUser', {
           clientId: client.clientId,
           tabId: match.tab.tabId,
+          keepOpen: input.keepOpen,
           task: input.task,
           focus: input.focus ?? false,
         });
 
+        if (input.keepOpen && attached.ownership === 'owned' && !attached.keepOpen) {
+          throw Error('Keep was not confirmed. Reload the t3Browse extension before cleanup.');
+        }
         client.currentTabId = attached.tabId;
         if (attached.ownership === 'owned') {
           client.ownedTabIds.add(attached.tabId);
@@ -747,6 +752,7 @@ export class T3BrowseDaemon implements ExtensionBridge {
 
         const groupNote = attached.groupTitle ? ` (kept in your group "${attached.groupTitle}")` : ' (kept in place, not regrouped)';
         let text = `Attached to existing tab #${attached.tabId} [${match.reason}]${groupNote}: ${attached.title || '(untitled)'} — ${compactDisplayUrl(attached.url)}`;
+        if (attached.ownership === 'owned') text += attached.keepOpen ? ' [kept]' : ' [temporary]';
         if (input.view && input.view !== 'none') {
           const viewOpts: ViewToolInput =
             input.view === 'interactive'
@@ -761,6 +767,17 @@ export class T3BrowseDaemon implements ExtensionBridge {
           tabId: attached.tabId,
           data: attached,
         };
+      }
+
+      case 'keep': {
+        const task = input.task?.trim();
+        const tabId = input.tabId ?? (task ? undefined : client.currentTabId);
+        if (!task && tabId === undefined) throw Error('Specify a tab ID or task to keep');
+        const res = await this.call<{ kept: number[] }>('tabs.keep', {
+          clientId: client.clientId, task, tabIds: tabId === undefined ? undefined : [tabId],
+        });
+        for (const id of res.kept) this.touchTab(id, 'owned', true, client.clientId);
+        return { text: `Kept #${res.kept.join(', #')} until explicitly closed.`, data: res };
       }
 
       case 'close': {
@@ -815,8 +832,10 @@ export class T3BrowseDaemon implements ExtensionBridge {
           clientId: client.clientId,
           task,
           tabIds,
+          keepTabIds: input.keepTabIds,
           includeKeepOpen: false,
         });
+        for (const id of res.kept ?? []) this.touchTab(id, 'owned', true, client.clientId);
         for (const id of [...res.closedOwned, ...(res.missing ?? [])]) {
           client.ownedTabIds.delete(id);
           this.tabTouchTimes.delete(id);

@@ -96,6 +96,7 @@ Tab commands:
   t3browse tabs list [--query <q>]
   t3browse tabs open <url> --task "<name>" [--view outline|snapshot|interactive|text|markdown] [--focus] [--keep-open] [--collapsed]
   t3browse tabs use [url] [--active] [--title <t>] [--tab <id>] [--view outline|snapshot|text|markdown] [--open-if-missing] [--task "<name>"]
+  t3browse tabs keep [--tab <id> | --task <name>]
   t3browse tabs close [--tab <id>]
   t3browse tabs release [--tab <id>]
   t3browse tabs finish [--task "<name>"]
@@ -571,14 +572,14 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
   }
 
   if (cmd === 'tabs') {
-    const action = (positional[0] ?? 'list') as 'list' | 'open' | 'use' | 'close' | 'release' | 'finish' | 'group';
+    const action = (positional[0] ?? 'list') as 'list' | 'open' | 'use' | 'keep' | 'close' | 'release' | 'finish' | 'group';
     const payload: Record<string, unknown> = {
       action,
       clientId: 'cli',
       url: strFlag(flags.url) ?? (action === 'open' || action === 'use' ? positional[1] : undefined),
       title: strFlag(flags.title),
       query: strFlag(flags.query) ?? (action === 'list' ? positional[1] : undefined),
-      tabId: numFlag(flags.tab) ?? numFlag(flags.tabId) ?? (action === 'close' || action === 'release' ? Number(positional[1]) || undefined : undefined),
+      tabId: numFlag(flags.tab) ?? numFlag(flags.tabId) ?? (action === 'keep' || action === 'close' || action === 'release' ? Number(positional[1]) || undefined : undefined),
       active: boolFlag(flags.active),
       task: strFlag(flags.task) ?? strFlag(flags.group) ?? (action === 'group' ? positional[1] : undefined),
       newTitle: strFlag(flags['new-title']) ?? strFlag(flags.newTitle),
@@ -586,6 +587,7 @@ export async function runCli(argv: string[], binEntryPath: string): Promise<void
       focus: boolFlag(flags.focus),
       collapsed: boolFlag(flags.collapsed),
       keepOpen: boolFlag(flags['keep-open']) ?? boolFlag(flags.keepOpen),
+      keepTabIds: strFlag(flags['keep-tabs'])?.split(',').map(Number),
       openIfMissing: boolFlag(flags['open-if-missing']) ?? boolFlag(flags.openIfMissing),
       view: strFlag(flags.view),
       maxChars: numFlag(flags['max-chars']) ?? numFlag(flags.maxChars),

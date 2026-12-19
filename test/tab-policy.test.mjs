@@ -11,7 +11,7 @@ function fixture() {
   const code = buildSync({
     stdin: { contents: source + `
       stateLoaded = true;
-      module.exports = { state, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
+      module.exports = { state, keepTabs, closeTabs, releaseTabs, finishTask, openOwnedTab, attachUserTab, updateTaskGroup };
     `, loader: 'ts', resolveDir: 'src/extension' },
     write: false, bundle: true, platform: 'node', format: 'cjs',
   }).outputFiles[0].text;
@@ -97,4 +97,29 @@ test('release only detaches borrowed tabs', async () => {
   await f.releaseTabs({ ...args, tabIds: [2] });
   assert.ok(f.tabs.has(2));
   assert.equal(f.state.borrowedTabs[2], undefined);
+});
+
+test('keep after opening preserves the exact tab across release attempts and cleanup', async () => {
+  for (const mode of ['keep', 'use', 'finish', 'task']) {
+    const f = fixture();
+    const original = f.tabs.get(1);
+    const args = { clientId: 'one', task: 'Search' };
+    if (mode === 'keep') await f.keepTabs({ ...args, tabIds: [1] });
+    if (mode === 'task') await f.keepTabs(args);
+    if (mode === 'use') await f.attachUserTab({ ...args, tabId: 1, keepOpen: true });
+    if (mode === 'finish') args.keepTabIds = [1];
+    assert.deepEqual((await f.finishTask(args)).kept, [1]);
+    assert.equal(f.tabs.get(1), original);
+    assert.deepEqual((await f.finishTask({ ...args, tabIds: [1] })).kept, [1]);
+  }
+});
+
+test('invalid keep selection or failed persistence aborts cleanup', async () => {
+  const f = fixture();
+  const args = { clientId: 'one', task: 'Search', keepTabIds: [1, 2] };
+  await assert.rejects(f.finishTask(args), /outside/);
+  assert.equal(f.state.ownedTabs[1].keepOpen, false);
+  f.chrome.storage.session.set = async () => { throw Error('storage failed'); };
+  await assert.rejects(f.finishTask({ ...args, keepTabIds: [1] }), /storage failed/);
+  assert.equal(f.events.length, 0);
 });

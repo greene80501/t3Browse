@@ -98,14 +98,16 @@ export async function startMcpServer(
     'tabs',
     {
       description:
-        'Tabs/groups: list, open (task group), use (user tab in place), group, close, release, finish. Optional `view` reads in 1 turn. Extra opts: title,newTitle,color,focus,collapsed,keepOpen,openIfMissing,maxChars.',
+        'Tabs/groups: list, open (task group), use (user tab in place), group, keep (by tabId or task), close, release (borrowed only), finish (optionally keepTabIds). Optional `view` reads in 1 turn. Extra opts: title,newTitle,color,focus,collapsed,keepOpen,openIfMissing,maxChars.',
       inputSchema: z
         .object({
-          action: z.enum(['list', 'open', 'use', 'close', 'release', 'finish', 'group']),
+          action: z.enum(['list', 'open', 'use', 'keep', 'close', 'release', 'finish', 'group']),
           url: z.string().optional(),
           tabId: z.number().int().optional(),
           active: z.boolean().optional(),
           task: z.string().optional(),
+          keepOpen: z.boolean().optional(),
+          keepTabIds: z.array(z.number().int().positive()).optional(),
           query: z.string().optional(),
           view: z.enum(['none', 'snapshot', 'interactive', 'outline', 'text', 'markdown']).optional(),
         })

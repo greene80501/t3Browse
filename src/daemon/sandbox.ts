@@ -29,9 +29,10 @@ export interface SandboxTabsApi {
     view?: TabsToolInput['view'];
     maxChars?: number;
   }): Promise<ToolResult>;
+  keep(tabId?: number): Promise<ToolResult>;
   close(tabId?: number): Promise<ToolResult>;
   release(tabId?: number): Promise<ToolResult>;
-  finish(task?: string): Promise<ToolResult>;
+  finish(task?: string, keepTabIds?: number[]): Promise<ToolResult>;
   group(opts: { task: string; newTitle?: string; color?: TabsToolInput['color']; collapsed?: boolean }): Promise<ToolResult>;
 }
 
@@ -281,9 +282,10 @@ export async function executeRunScript(
       }
       return res;
     },
+    keep: (tabId) => ctx.handleTabs({ action: 'keep', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
     close: (tabId) => ctx.handleTabs({ action: 'close', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
     release: (tabId) => ctx.handleTabs({ action: 'release', tabId: tabId ?? activeTabId, clientId: ctx.clientId }),
-    finish: (task) => ctx.handleTabs({ action: 'finish', task, clientId: ctx.clientId }),
+    finish: (task, keepTabIds) => ctx.handleTabs({ action: 'finish', task, keepTabIds, clientId: ctx.clientId }),
     group: (opts) => ctx.handleTabs({ action: 'group', ...opts, clientId: ctx.clientId }),
   };
 
